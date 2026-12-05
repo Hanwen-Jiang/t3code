@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import {
+  ANTIGRAVITY_DEFAULT_MODEL,
   type AgentSessionSource,
   type ServerSettingsError,
   EventId,
@@ -99,6 +100,10 @@ function candidate(
 }
 
 const PI_MODEL_SELECTION = { instanceId: ProviderInstanceId.make("pi"), model: "default" };
+const ANTIGRAVITY_MODEL_SELECTION = {
+  instanceId: ProviderInstanceId.make("antigravity"),
+  model: ANTIGRAVITY_DEFAULT_MODEL,
+};
 
 // Pi threads are owned by their session file path, not the session UUID.
 const nativeId = ({ source }: ReturnType<typeof candidate>) =>
@@ -931,5 +936,36 @@ it.effect("imports under a policy ceiling in the project's default, kept under t
     expect(Option.getOrThrow(yield* runtimes.getByThreadId({ threadId })).runtimeMode).toBe(
       "auto-accept-edits",
     );
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect("imports an Antigravity session cleanly and stays idempotent on repeat", () =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
+    const source = candidate(ANTIGRAVITY_MODEL_SELECTION, "ag-import-session-1", "antigravity");
+    const threadId = importId(source);
+    const importer = yield* makeImporter([source]);
+
+    expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(yield* importer.run).toEqual({ importedCount: 0, skippedCount: 0 });
+
+    const records = yield* projections.getThreadRecords(threadId, ["messages", "providerThreads"]);
+    expect(records.thread.title).toBe("Imported thread");
+    expect(records.thread.modelSelection).toEqual(ANTIGRAVITY_MODEL_SELECTION);
+    expect(records.messages.map((message) => `${message.role}:${message.text}`)).toEqual([
+      "user:Fix it",
+      "assistant:Fixed",
+    ]);
+    expect(records.providerThreads).toHaveLength(1);
+    expect(records.providerThreads[0]?.nativeThreadRef).toEqual({
+      driver: ProviderDriverKind.make("antigravity"),
+      nativeId: "ag-import-session-1",
+      strength: "strong",
+    });
+
+    const runtime = Option.getOrThrow(yield* runtimes.getByThreadId({ threadId }));
+    expect(runtime.providerName).toBe("antigravity");
+    expect(runtime.resumeCursor).toEqual({ threadId: "ag-import-session-1" });
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

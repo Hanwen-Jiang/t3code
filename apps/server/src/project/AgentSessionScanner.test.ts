@@ -57,6 +57,7 @@ interface ScannerTestInput {
   readonly claudeHomePath: string;
   readonly codexHomePath: string;
   readonly piAgentDir?: string;
+  readonly antigravityGeminiHome?: string;
   readonly importedWorkspaceRoots?: ReadonlyArray<string>;
   readonly configBaseDir?: string;
   readonly providerInstances?: ContractServerSettings["providerInstances"];
@@ -120,6 +121,19 @@ const layerScannerTest = (input: ScannerTestInput) =>
               ],
               config: {},
             },
+            // Keeps the default Antigravity instance off the developer's real ~/.gemini/antigravity.
+            [ProviderInstanceId.make("antigravity")]: {
+              driver: ProviderDriverKind.make("antigravity"),
+              enabled: input.antigravityGeminiHome !== undefined,
+              environment: [
+                {
+                  name: "GEMINI_HOME",
+                  value: input.antigravityGeminiHome ?? `${input.claudeHomePath}/gemini-home`,
+                  sensitive: false,
+                },
+              ],
+              config: {},
+            },
             ...input.providerInstances,
           },
         }),
@@ -139,10 +153,15 @@ const runScan = (input: ScannerTestInput) =>
     return yield* scanner.scan;
   }).pipe(Effect.provide(layerScannerTest(input)));
 
-const runRecentThreadOutcomes = (input: ScannerTestInput & { readonly workspaceRoot: string }) =>
+const runRecentThreadOutcomes = (
+  input: ScannerTestInput & {
+    readonly workspaceRoot: string;
+    readonly completedSources?: ReadonlyArray<AgentSessionImportSource>;
+  },
+) =>
   Effect.gen(function* () {
     const scanner = yield* AgentSessionScanner.AgentSessionScanner;
-    return yield* scanner.recentThreads(input.workspaceRoot).pipe(
+    return yield* scanner.recentThreads(input.workspaceRoot, input.completedSources).pipe(
       Stream.runCollect,
       Effect.map((outcomes) => Array.from(outcomes)),
     );
@@ -1981,4 +2000,188 @@ describe("parseAgentSessionTranscript", () => {
         : { title: thread.title, texts: thread.messages.map((message) => message.text) },
     ).toEqual(expected);
   });
+
+  it.effect(
+    "scans Antigravity conversation summaries, parses clean turns, and skips subagents and missing workspaces",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-ag-claude-");
+        const codexHomePath = yield* makeTempDir("t3code-ag-codex-");
+        const antigravityGeminiHome = yield* makeTempDir("t3code-ag-gemini-");
+        const workspace = yield* makeTempDir("t3code-ag-workspace-");
+        const missingWorkspace = path.join(workspace, "does-not-exist");
+        const antigravityDir = path.join(antigravityGeminiHome, "antigravity");
+        yield* fileSystem.makeDirectory(antigravityDir, { recursive: true });
+
+        const mainSessionId = "ag-conv-1111";
+        const subagentSessionId = "ag-sub-2222";
+        const missingWorkspaceSessionId = "ag-missing-3333";
+
+        const dbPath = path.join(antigravityDir, "conversation_summaries.db");
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(`
+            CREATE TABLE conversation_summaries (
+              conversation_id TEXT PRIMARY KEY,
+              title TEXT NOT NULL DEFAULT '',
+              preview TEXT NOT NULL DEFAULT '',
+              step_count INTEGER NOT NULL DEFAULT 0,
+              last_modified_time TEXT NOT NULL DEFAULT '',
+              workspace_uris TEXT NOT NULL DEFAULT '',
+              parent_conversation_id TEXT NOT NULL DEFAULT ''
+            );
+          `);
+          const insert = db.prepare(`
+            INSERT INTO conversation_summaries (
+              conversation_id, title, preview, step_count, last_modified_time,
+              workspace_uris, parent_conversation_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          `);
+          insert.run(
+            mainSessionId,
+            "Antigravity Feature Migration",
+            "",
+            4,
+            "2026-08-24 12:00:00+00:00",
+            JSON.stringify([`file://${encodeURI(workspace)}`]),
+            "",
+          );
+          insert.run(
+            subagentSessionId,
+            "Subagent Conversation",
+            "",
+            2,
+            "2026-08-24 12:00:00+00:00",
+            JSON.stringify([workspace]),
+            mainSessionId,
+          );
+          insert.run(
+            missingWorkspaceSessionId,
+            "Deleted Directory Conversation",
+            "",
+            2,
+            "2026-08-24 12:00:00+00:00",
+            JSON.stringify([missingWorkspace]),
+            "",
+          );
+        } finally {
+          db.close();
+        }
+
+        const writeAgTranscript = (sessionId: string, lines: ReadonlyArray<unknown>) =>
+          writeTranscript({
+            filePath: path.join(
+              antigravityDir,
+              "brain",
+              sessionId,
+              ".system_generated",
+              "logs",
+              "transcript.jsonl",
+            ),
+            contents: lines.map((line) => JSON.stringify(line)).join("\n"),
+            mtimeMs: nowMs,
+          });
+
+        yield* writeAgTranscript(mainSessionId, [
+          {
+            step_index: 0,
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            created_at: "2026-08-24T11:55:00Z",
+            content:
+              "<USER_REQUEST>\nImplement Antigravity history import\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\ntime: now\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nmodel changed\n</USER_SETTINGS_CHANGE>",
+          },
+          {
+            step_index: 1,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            created_at: "2026-08-24T11:55:05Z",
+            thinking: "internal reasoning only",
+          },
+          {
+            step_index: 2,
+            source: "MODEL",
+            type: "GENERIC",
+            created_at: "2026-08-24T11:55:10Z",
+            content: "NOISY_TOOL_OUTPUT",
+          },
+          {
+            step_index: 3,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            created_at: "2026-08-24T11:55:20Z",
+            content: "Antigravity import is ready.",
+          },
+        ]);
+        yield* writeAgTranscript(subagentSessionId, [
+          {
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            created_at: "2026-08-24T11:56:00Z",
+            content: "Subagent task",
+          },
+        ]);
+        yield* writeAgTranscript(missingWorkspaceSessionId, [
+          {
+            source: "USER_EXPLICIT",
+            type: "USER_INPUT",
+            created_at: "2026-08-24T11:57:00Z",
+            content: "Missing workspace task",
+          },
+        ]);
+
+        const scanResult = yield* runScan({
+          claudeHomePath,
+          codexHomePath,
+          antigravityGeminiHome,
+        });
+        expect(scanResult.candidates).toHaveLength(1);
+        expect(scanResult.candidates[0]).toMatchObject({
+          path: workspace,
+          sources: ["antigravity"],
+          threadCount: 1,
+          alreadyImported: false,
+        });
+
+        const firstPass = yield* runRecentThreadOutcomes({
+          claudeHomePath,
+          codexHomePath,
+          antigravityGeminiHome,
+          workspaceRoot: workspace,
+        });
+        expect(firstPass).toHaveLength(1);
+        const importable = firstPass[0]!;
+        expect(importable._tag).toBe("Importable");
+        if (importable._tag === "Importable") {
+          expect(importable.thread.source).toBe("antigravity");
+          expect(importable.thread.providerSessionId).toBe(mainSessionId);
+          expect(importable.thread.title).toBe("Antigravity Feature Migration");
+          expect(importable.thread.messages).toEqual([
+            {
+              role: "user",
+              text: "Implement Antigravity history import",
+              createdAt: "2026-08-24T11:55:00.000Z",
+            },
+            {
+              role: "assistant",
+              text: "Antigravity import is ready.",
+              createdAt: "2026-08-24T11:55:20.000Z",
+            },
+          ]);
+
+          const secondPass = yield* runRecentThreadOutcomes({
+            claudeHomePath,
+            codexHomePath,
+            antigravityGeminiHome,
+            workspaceRoot: workspace,
+            completedSources: [importable.source],
+          });
+          expect(secondPass.map((outcome) => outcome._tag)).toEqual(["AlreadyImported"]);
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });
