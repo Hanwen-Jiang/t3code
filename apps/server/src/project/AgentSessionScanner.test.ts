@@ -2184,4 +2184,203 @@ describe("parseAgentSessionTranscript", () => {
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
+
+  it("parses Windows drive, UNC, and POSIX file URIs for Antigravity workspaces", () => {
+    expect(
+      AgentSessionScanner.parseAntigravityWorkspaceUris(
+        JSON.stringify([
+          "file:///C:/Users/Alice%20Smith/proj",
+          "file://server/share/repo",
+          "file:///C:/Users/Alice%20Smith/proj",
+        ]),
+        true,
+      ),
+    ).toEqual(["C:\\Users\\Alice Smith\\proj", "\\\\server\\share\\repo"]);
+
+    expect(
+      AgentSessionScanner.parseAntigravityWorkspaceUris(
+        JSON.stringify(["file:///Users/haven/projs./openreins"]),
+        false,
+      ),
+    ).toEqual(["/Users/haven/projs./openreins"]);
+  });
+
+  it.effect(
+    "imports Antigravity 90-day sessions, conversations_fts fallback without transcript.jsonl, and multi-workspace sessions",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const oldMtimeMs = nowMs - 90 * 24 * 60 * 60 * 1000;
+        const claudeHomePath = yield* makeTempDir("t3code-ag-edge-claude-");
+        const codexHomePath = yield* makeTempDir("t3code-ag-edge-codex-");
+        const antigravityGeminiHome = yield* makeTempDir("t3code-ag-edge-gemini-");
+        const workspaceOne = yield* makeTempDir("t3code-ag-edge-ws1-");
+        const workspaceTwo = yield* makeTempDir("t3code-ag-edge-ws2-");
+        const antigravityDir = path.join(antigravityGeminiHome, "antigravity");
+        yield* fileSystem.makeDirectory(antigravityDir, { recursive: true });
+
+        const ftsSessionId = "ag-fts-90d-1111";
+        const multiWsSessionId = "ag-multi-ws-2222";
+
+        const dbPath = path.join(antigravityDir, "conversation_summaries.db");
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(`
+            CREATE TABLE conversation_summaries (
+              conversation_id TEXT PRIMARY KEY,
+              title TEXT NOT NULL DEFAULT '',
+              preview TEXT NOT NULL DEFAULT '',
+              step_count INTEGER NOT NULL DEFAULT 0,
+              last_modified_time TEXT NOT NULL DEFAULT '',
+              workspace_uris TEXT NOT NULL DEFAULT '',
+              parent_conversation_id TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE conversations_fts (
+              conversation_id TEXT,
+              chunk_index INTEGER,
+              user_body TEXT,
+              agent_body TEXT
+            );
+          `);
+          const insert = db.prepare(`
+            INSERT INTO conversation_summaries (
+              conversation_id, title, preview, step_count, last_modified_time,
+              workspace_uris, parent_conversation_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          `);
+          insert.run(
+            ftsSessionId,
+            "Legacy PB Conversation",
+            "",
+            4,
+            "2026-05-26 12:00:00+00:00",
+            JSON.stringify([`file://${encodeURI(workspaceOne)}`]),
+            "",
+          );
+          insert.run(
+            multiWsSessionId,
+            "Cross Repo Session",
+            "",
+            2,
+            "2026-08-24 11:00:00+00:00",
+            JSON.stringify([
+              `file://${encodeURI(workspaceOne)}`,
+              `file://${encodeURI(workspaceTwo)}`,
+            ]),
+            "",
+          );
+          db.prepare(
+            "INSERT INTO conversations_fts (conversation_id, chunk_index, user_body, agent_body) VALUES (?, ?, ?, ?)",
+          ).run(
+            ftsSessionId,
+            0,
+            "<USER_REQUEST>\nRecover legacy prompt\n</USER_REQUEST>",
+            "Recovered assistant summary",
+          );
+        } finally {
+          db.close();
+        }
+
+        // Legacy session has only conversations/<id>.pb without transcript.jsonl.
+        yield* writeTranscript({
+          filePath: path.join(antigravityDir, "conversations", `${ftsSessionId}.pb`),
+          contents: "binary-pb-stub",
+          mtimeMs: oldMtimeMs,
+        });
+        yield* writeTranscript({
+          filePath: path.join(
+            antigravityDir,
+            "brain",
+            multiWsSessionId,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+          ),
+          contents: [
+            JSON.stringify({
+              source: "USER_EXPLICIT",
+              type: "USER_INPUT",
+              created_at: "2026-08-24T10:50:00Z",
+              content: "Sync both repos",
+            }),
+            JSON.stringify({
+              source: "MODEL",
+              type: "PLANNER_RESPONSE",
+              created_at: "2026-08-24T10:55:00Z",
+              content: "Both workspaces synced.",
+            }),
+          ].join("\n"),
+          mtimeMs: nowMs,
+        });
+
+        const scanResult = yield* runScan({
+          claudeHomePath,
+          codexHomePath,
+          antigravityGeminiHome,
+        });
+        expect(scanResult.candidates.map((candidate) => candidate.path).toSorted()).toEqual(
+          [workspaceOne, workspaceTwo].toSorted(),
+        );
+        expect(
+          scanResult.candidates.find((candidate) => candidate.path === workspaceOne)?.threadCount,
+        ).toBe(2);
+        expect(
+          scanResult.candidates.find((candidate) => candidate.path === workspaceTwo)?.threadCount,
+        ).toBe(1);
+
+        const ws1Outcomes = yield* runRecentThreadOutcomes({
+          claudeHomePath,
+          codexHomePath,
+          antigravityGeminiHome,
+          workspaceRoot: workspaceOne,
+        });
+        const ws1Threads = ws1Outcomes.flatMap((outcome) =>
+          outcome._tag === "Importable" ? [outcome.thread] : [],
+        );
+        expect(ws1Threads).toHaveLength(2);
+        const ftsThread = ws1Threads.find((thread) => thread.providerSessionId === ftsSessionId);
+        expect(ftsThread?.title).toBe("Legacy PB Conversation");
+        expect(ftsThread?.messages.map((message) => `${message.role}:${message.text}`)).toEqual([
+          "user:Recover legacy prompt",
+          "assistant:Recovered assistant summary",
+        ]);
+
+        const ws2Outcomes = yield* runRecentThreadOutcomes({
+          claudeHomePath,
+          codexHomePath,
+          antigravityGeminiHome,
+          workspaceRoot: workspaceTwo,
+        });
+        expect(ws2Outcomes).toHaveLength(1);
+        const ws2Importable = ws2Outcomes[0]!;
+        expect(ws2Importable._tag).toBe("Importable");
+        if (ws2Importable._tag === "Importable") {
+          expect(ws2Importable.thread.providerSessionId).toBe(`${multiWsSessionId}:1`);
+          expect(ws2Importable.thread.messages.map((message) => message.text)).toEqual([
+            "Sync both repos",
+            "Both workspaces synced.",
+          ]);
+
+          const ws1Source = ws1Outcomes.find(
+            (outcome) =>
+              outcome._tag === "Importable" &&
+              outcome.thread.providerSessionId === multiWsSessionId,
+          );
+          expect(ws1Source?._tag).toBe("Importable");
+          if (ws1Source?._tag === "Importable") {
+            const repeatWs2 = yield* runRecentThreadOutcomes({
+              claudeHomePath,
+              codexHomePath,
+              antigravityGeminiHome,
+              workspaceRoot: workspaceTwo,
+              completedSources: [ws1Source.source],
+            });
+            expect(repeatWs2.map((outcome) => outcome._tag)).toEqual(["Importable"]);
+          }
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 });

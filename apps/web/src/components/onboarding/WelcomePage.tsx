@@ -2086,8 +2086,16 @@ const IMPORT_SOURCE_NAMES: Record<AgentSessionSource, string> = {
 // The scan reads only agents that are turned on, so name only those.
 function useImportSourcesLabel(environmentId: EnvironmentId) {
   const providers = useAtomValue(serverEnvironment.providersValueAtom(environmentId));
-  const sources = AgentSessionSource.literals.filter((source) =>
-    providers?.some((provider) => provider.enabled && provider.driver === source),
+  const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
+  const sources = AgentSessionSource.literals.filter(
+    (source) =>
+      providers?.some((provider) => provider.enabled && provider.driver === source) ||
+      (source === "antigravity" &&
+        providers?.some(
+          (provider) =>
+            provider.driver === "antigravity" &&
+            serverConfig?.settings.providerInstances[provider.instanceId] === undefined,
+        )),
   );
   return {
     count: sources.length,

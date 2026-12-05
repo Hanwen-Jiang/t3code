@@ -1,5 +1,6 @@
 import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeURL from "node:url";
 import * as NodeZlib from "node:zlib";
 
 import {
@@ -94,6 +95,7 @@ const MAX_METADATA_OPERATIONS_PER_SOURCE = MAX_TRANSCRIPTS_PER_SOURCE * 4;
 const MAX_METADATA_RECORDS_PER_SOURCE = 100_000;
 const MAX_METADATA_RECORDS_PER_TRANSCRIPT = 1_000;
 const RECENT_THREAD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
+const ANTIGRAVITY_RECENT_THREAD_WINDOW_MS = 365 * 24 * 60 * 60 * 1000;
 // Screenshot-heavy transcripts can reach GiB; select fields while streaming to avoid allocating payloads.
 const MAX_IMPORTED_TRANSCRIPT_BYTES = 4 * 1024 * 1024 * 1024;
 const MAX_IMPORTED_MESSAGES = 200;
@@ -282,8 +284,10 @@ interface RawCandidate {
     readonly mtimeMs: number | null;
     readonly projectRoots?: ReadonlyArray<string> | undefined;
     readonly antigravitySessionId?: string | undefined;
+    readonly antigravityRawSessionId?: string | undefined;
     readonly antigravityTitle?: string | undefined;
     readonly antigravityCwd?: string | undefined;
+    readonly antigravityFtsFallback?: boolean | undefined;
   }>;
 }
 
@@ -295,8 +299,10 @@ interface TranscriptCandidate {
   readonly identity: TranscriptIdentity;
   readonly projectRoots?: ReadonlyArray<string> | undefined;
   readonly antigravitySessionId?: string | undefined;
+  readonly antigravityRawSessionId?: string | undefined;
   readonly antigravityTitle?: string | undefined;
   readonly antigravityCwd?: string | undefined;
+  readonly antigravityFtsFallback?: boolean | undefined;
 }
 
 interface MetadataReadBudget {
@@ -396,7 +402,10 @@ const emptyClaudeFields: ClaudeFields = {
 // Claude Code's model name for its own local errors, such as "Invalid API key".
 const CLAUDE_SYNTHETIC_MODEL = "<synthetic>";
 
-function parseAntigravityWorkspaceUris(raw: string): ReadonlyArray<string> {
+export function parseAntigravityWorkspaceUris(
+  raw: string,
+  isWindows: boolean,
+): ReadonlyArray<string> {
   const trimmed = raw.trim();
   if (trimmed.length === 0) return [];
   let entries: Array<string>;
@@ -419,9 +428,9 @@ function parseAntigravityWorkspaceUris(raw: string): ReadonlyArray<string> {
     if (value.length === 0) continue;
     if (value.startsWith("file://")) {
       try {
-        value = decodeURIComponent(new URL(value).pathname);
+        value = NodeURL.fileURLToPath(value, { windows: isWindows });
       } catch {
-        // Keep unparsed URI as-is when URL decoding fails.
+        continue;
       }
     }
     if (!seen.has(value)) {
@@ -2000,39 +2009,167 @@ export const make = Effect.gen(function* () {
         typeof row.conversation_id === "string" ? row.conversation_id.trim() : "";
       if (conversationId.length === 0) continue;
       const rawWorkspaces = typeof row.workspace_uris === "string" ? row.workspace_uris : "";
-      const primaryWorkspace = parseAntigravityWorkspaceUris(rawWorkspaces)[0];
-      if (!primaryWorkspace) continue;
+      const workspaces = parseAntigravityWorkspaceUris(rawWorkspaces, isWindows);
+      if (workspaces.length === 0) continue;
 
-      if (operationsRemaining <= 0) {
-        truncated = true;
-        break;
+      const candidatePaths: ReadonlyArray<{
+        readonly filePath: string;
+        readonly ftsFallback: boolean;
+      }> = [
+        {
+          filePath: path.join(
+            homePath,
+            "brain",
+            conversationId,
+            ".system_generated",
+            "logs",
+            "transcript.jsonl",
+          ),
+          ftsFallback: false,
+        },
+        {
+          filePath: path.join(homePath, "conversations", `${conversationId}.db`),
+          ftsFallback: true,
+        },
+        {
+          filePath: path.join(homePath, "conversations", `${conversationId}.pb`),
+          ftsFallback: true,
+        },
+      ];
+
+      let resolvedCandidate:
+        | {
+            readonly filePath: string;
+            readonly stats: FileSystem.File.Info;
+            readonly mtimeMs: number;
+            readonly ftsFallback: boolean;
+          }
+        | undefined;
+      for (const candidatePath of candidatePaths) {
+        if (operationsRemaining <= 0) {
+          truncated = true;
+          break;
+        }
+        operationsRemaining -= 1;
+        const stats = yield* statOption(candidatePath.filePath);
+        if (
+          Option.isSome(stats) &&
+          stats.value.type === "File" &&
+          Option.isSome(stats.value.mtime)
+        ) {
+          resolvedCandidate = {
+            filePath: candidatePath.filePath,
+            stats: stats.value,
+            mtimeMs: stats.value.mtime.value.getTime(),
+            ftsFallback: candidatePath.ftsFallback,
+          };
+          break;
+        }
       }
-      operationsRemaining -= 1;
-      const filePath = path.join(
-        homePath,
-        "brain",
-        conversationId,
-        ".system_generated",
-        "logs",
-        "transcript.jsonl",
-      );
-      const stats = yield* statOption(filePath);
-      if (Option.isNone(stats) || stats.value.type !== "File" || Option.isNone(stats.value.mtime)) {
-        continue;
-      }
+      if (truncated && resolvedCandidate === undefined) break;
+      if (resolvedCandidate === undefined) continue;
+
       const title = typeof row.title === "string" ? row.title.trim() : "";
-      transcripts.push({
-        filePath,
-        mtimeMs: stats.value.mtime.value.getTime(),
-        providerInstanceId,
-        homePath,
-        identity: transcriptIdentity(filePath, stats.value),
-        antigravitySessionId: conversationId,
-        antigravityTitle: title.length > 0 ? title : undefined,
-        antigravityCwd: primaryWorkspace,
-      });
+      const identity = transcriptIdentity(resolvedCandidate.filePath, resolvedCandidate.stats);
+      for (const [wsIndex, cwd] of workspaces.entries()) {
+        transcripts.push({
+          filePath: resolvedCandidate.filePath,
+          mtimeMs: resolvedCandidate.mtimeMs,
+          providerInstanceId,
+          homePath,
+          identity,
+          antigravitySessionId: wsIndex === 0 ? conversationId : `${conversationId}:${wsIndex}`,
+          antigravityRawSessionId: conversationId,
+          antigravityTitle: title.length > 0 ? title : undefined,
+          antigravityCwd: cwd,
+          ...(resolvedCandidate.ftsFallback ? { antigravityFtsFallback: true } : {}),
+        });
+      }
     }
     return { transcripts, truncated, operationsUsed: operationBudget - operationsRemaining };
+  });
+
+  const readAntigravityFallbackThread = Effect.fn(
+    "AgentSessionScanner.readAntigravityFallbackThread",
+  )(function* (input: {
+    readonly homePath: string;
+    readonly providerInstanceId: ProviderInstanceId;
+    readonly rawSessionId: string;
+    readonly sessionId: string;
+    readonly savedTitle: string | undefined;
+    readonly mtimeMs: number;
+  }) {
+    const databasePath = path.join(input.homePath, ANTIGRAVITY_SUMMARIES_DATABASE);
+    const fallbackTimestamp = DateTime.formatIso(DateTime.makeUnsafe(input.mtimeMs));
+    return yield* Effect.try({
+      try: () => {
+        const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
+        try {
+          database.exec("PRAGMA busy_timeout = 100");
+          const userParts: Array<string> = [];
+          const agentParts: Array<string> = [];
+          try {
+            const ftsRows = database
+              .prepare(
+                "SELECT user_body, agent_body FROM conversations_fts WHERE conversation_id = ? ORDER BY chunk_index ASC",
+              )
+              .all(input.rawSessionId);
+            for (const ftsRow of ftsRows) {
+              if (typeof ftsRow.user_body === "string" && ftsRow.user_body.trim().length > 0) {
+                userParts.push(ftsRow.user_body);
+              }
+              if (typeof ftsRow.agent_body === "string" && ftsRow.agent_body.trim().length > 0) {
+                agentParts.push(ftsRow.agent_body);
+              }
+            }
+          } catch {
+            // Minimal or mocked databases may omit the FTS virtual table.
+          }
+
+          const messages: Array<AgentSessionThreadMessage> = [];
+          const userText = antigravityUserText(userParts.join("\n\n"));
+          if (userText.length > 0) {
+            messages.push({ role: "user", text: userText, createdAt: fallbackTimestamp });
+          }
+          const agentText = trimBlankLines(agentParts.join("\n\n")).trim();
+          if (agentText.length > 0) {
+            messages.push({ role: "assistant", text: agentText, createdAt: fallbackTimestamp });
+          }
+
+          if (messages.length === 0) {
+            const summaryRow = database
+              .prepare("SELECT preview FROM conversation_summaries WHERE conversation_id = ?")
+              .get(input.rawSessionId);
+            const rawPreview =
+              summaryRow && typeof summaryRow.preview === "string" ? summaryRow.preview : "";
+            const cleanedPreview = antigravityUserText(rawPreview);
+            if (cleanedPreview.length > 0) {
+              messages.push({ role: "user", text: cleanedPreview, createdAt: fallbackTimestamp });
+            }
+          }
+
+          if (messages.length === 0) return "empty" as const;
+          const firstUser = messages.find((message) => message.role === "user");
+          if (firstUser === undefined) return null;
+
+          return {
+            source: "antigravity" as const,
+            providerInstanceId: input.providerInstanceId,
+            providerSessionId: input.sessionId,
+            title:
+              input.savedTitle ?? deriveTitle("antigravity", firstUser.text) ?? "Imported thread",
+            model: null,
+            createdAt: fallbackTimestamp,
+            updatedAt: fallbackTimestamp,
+            messages,
+            omittedMessageCount: 0,
+          } satisfies AgentSessionThread;
+        } finally {
+          database.close();
+        }
+      },
+      catch: (cause) => new AntigravityStateReadError({ databasePath, cause }),
+    }).pipe(Effect.orElseSucceed(() => null));
   });
 
   const groupTranscriptsByCwd = Effect.fn("AgentSessionScanner.groupTranscriptsByCwd")(function* (
@@ -2060,7 +2197,7 @@ export const make = Effect.gen(function* () {
       // Codex is excluded: its first record carries the cwd and the subagent marker, and
       // rollouts imported before subagents were skipped must still be excluded by it.
       const rolloutCwd =
-        (source === "codex"
+        (source === "codex" || source === "antigravity"
           ? undefined
           : importedByFile.get(`${transcript.providerInstanceId}\0${transcript.filePath}`)
         )?.find(
@@ -2139,7 +2276,7 @@ export const make = Effect.gen(function* () {
           instanceId: ProviderInstanceId.make(source),
           config: { driver: ProviderDriverKind.make(source) },
         };
-        if (resolveProviderInstanceEnabled(defaultInstance.config)) {
+        if (source === "antigravity" || resolveProviderInstanceEnabled(defaultInstance.config)) {
           instances.push(defaultInstance);
         }
       }
@@ -2176,9 +2313,20 @@ export const make = Effect.gen(function* () {
             hostEnvironment,
           ).pipe(Effect.provideService(HostProcess.HomeDirectory, homeDir));
           const configuredGeminiHome = environment.GEMINI_HOME?.trim();
+          const setsHome =
+            instance.environment?.some(
+              (variable) =>
+                variable.name === "HOME" ||
+                variable.name === "USERPROFILE" ||
+                variable.name === "HOMEDRIVE",
+            ) ?? false;
+          const resolvedUserHome =
+            !setsHome && homeDir !== NodeOS.homedir()
+              ? homeDir
+              : resolveAntigravityUserHome(platform, environment, homeDir);
           const geminiHome = configuredGeminiHome
             ? path.resolve(expandHomePath(configuredGeminiHome, homeDir))
-            : path.join(resolveAntigravityUserHome(platform, environment, homeDir), ".gemini");
+            : path.join(resolvedUserHome, ".gemini");
           homePath = path.join(geminiHome, "antigravity");
         } else if (source === "claudeAgent") {
           const config = decodeClaudeSettings(instance.config ?? {});
@@ -2395,7 +2543,6 @@ export const make = Effect.gen(function* () {
     }
     const rootIdentity = yield* directoryIdentity(root);
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const cutoffMs = nowMs - RECENT_THREAD_WINDOW_MS;
 
     // Imports recorded since a budget-truncated collection can free budget for transcripts it cut off.
     if (cachedCandidates === null || cachedCandidates.metadataTruncated) {
@@ -2467,10 +2614,15 @@ export const make = Effect.gen(function* () {
       const resolved = path.resolve(expanded);
       if (!(yield* belongsToRoot(resolved))) continue;
 
+      const candidateCutoffMs =
+        nowMs -
+        (candidate.source === "antigravity"
+          ? ANTIGRAVITY_RECENT_THREAD_WINDOW_MS
+          : RECENT_THREAD_WINDOW_MS);
       for (const transcript of candidate.transcripts) {
         if (
           transcript.mtimeMs === null ||
-          transcript.mtimeMs < cutoffMs ||
+          transcript.mtimeMs < candidateCutoffMs ||
           transcript.mtimeMs > nowMs
         ) {
           continue;
@@ -2595,7 +2747,11 @@ export const make = Effect.gen(function* () {
           const identity = transcriptIdentity(transcript.filePath, stats.value);
           const completedSource = completed?.find(
             (source) =>
-              source.provider === candidate.source && sameTranscriptIdentity(source, identity),
+              source.provider === candidate.source &&
+              sameTranscriptIdentity(source, identity) &&
+              (candidate.source !== "antigravity" ||
+                transcript.antigravitySessionId === undefined ||
+                source.providerSessionId === transcript.antigravitySessionId),
           );
           if (completedSource !== undefined) {
             const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
@@ -2606,6 +2762,61 @@ export const make = Effect.gen(function* () {
               source: completedSource,
             });
           }
+
+          if (candidate.source === "antigravity" && transcript.antigravityFtsFallback === true) {
+            if (transcriptsRemaining === 0) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
+            }
+            const effectiveCwd = Option.fromNullOr(transcript.antigravityCwd ?? null);
+            if (Option.isNone(effectiveCwd)) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
+            }
+            const expandedCwd = expandHomePath(
+              (yield* projectCwd(effectiveCwd.value, transcript.projectRoots)).trim(),
+              homeDir,
+            );
+            if (
+              !path.isAbsolute(expandedCwd) ||
+              !(yield* belongsToRoot(path.resolve(expandedCwd)))
+            ) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
+            }
+            const worktree = yield* rootWorktree(path.resolve(expandedCwd));
+            const fallbackThread = yield* readAntigravityFallbackThread({
+              homePath: candidate.homePath,
+              providerInstanceId: candidate.providerInstanceId,
+              rawSessionId:
+                transcript.antigravityRawSessionId ?? transcript.antigravitySessionId ?? "",
+              sessionId: transcript.antigravitySessionId ?? "",
+              savedTitle: transcript.antigravityTitle,
+              mtimeMs: transcript.mtimeMs,
+            });
+            if (fallbackThread === "empty") {
+              return Option.none<AgentSessionRecentThread>();
+            }
+            if (fallbackThread === null) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
+            }
+            transcriptsRemaining -= 1;
+            const source: AgentSessionImportSource = {
+              ...identity,
+              provider: fallbackThread.source,
+              providerInstanceId: fallbackThread.providerInstanceId,
+              providerSessionId: fallbackThread.providerSessionId,
+            };
+            const sessionKey = `${fallbackThread.providerInstanceId}\0${fallbackThread.providerSessionId}`;
+            if (importedSessions.has(sessionKey)) {
+              return Option.some<AgentSessionRecentThread>({ _tag: "Duplicate", source });
+            }
+            importedSessions.add(sessionKey);
+            return Option.some<AgentSessionRecentThread>({
+              _tag: "Importable",
+              thread: fallbackThread,
+              source,
+              worktree,
+            });
+          }
+
           if (
             transcriptsRemaining === 0 ||
             identity.size > MAX_IMPORTED_TRANSCRIPT_BYTES ||
