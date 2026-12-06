@@ -45,6 +45,7 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import { resolveAntigravityUserHome } from "../provider/Drivers/AntigravitySkills.ts";
+import { scratchFolderRoot } from "./ManagedProjectFolders.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { parseGitfileTarget } from "./worktreeContainer.ts";
@@ -144,6 +145,19 @@ const TranscriptRecord = Schema.Struct({
   source: Schema.optional(Schema.String),
   created_at: Schema.optional(Schema.String),
   content: Schema.optional(Schema.String),
+  step_index: Schema.optional(Schema.Number),
+  tool_calls: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        name: Schema.optional(Schema.String),
+        args: Schema.optional(
+          Schema.Struct({
+            focus: Schema.optional(Schema.String),
+          }),
+        ),
+      }),
+    ),
+  ),
   cwd: Schema.optional(Schema.String),
   sessionId: Schema.optional(Schema.String),
   aiTitle: Schema.optional(Schema.String),
@@ -259,13 +273,20 @@ export type AgentSessionRecentThread =
   | { readonly _tag: "Duplicate"; readonly source: AgentSessionImportSource }
   | { readonly _tag: "Skipped" };
 
+export interface AntigravityScanSummary {
+  readonly candidates: ReadonlyArray<AgentSessionProjectCandidate>;
+  readonly scratchLastActiveAt: string | null;
+}
+
 export class AgentSessionScanner extends Context.Service<
   AgentSessionScanner,
   {
     readonly scan: Effect.Effect<AgentSessionScanResult, AgentSessionScanError>;
+    readonly scanAntigravity?: Effect.Effect<AntigravityScanSummary, AgentSessionScanError>;
     readonly recentThreads: (
       workspaceRoot: string,
       completedSources?: ReadonlyArray<AgentSessionImportSource>,
+      sources?: ReadonlyArray<AgentSessionSource>,
     ) => Stream.Stream<AgentSessionRecentThread, AgentSessionScanError>;
   }
 >()("t3/project/AgentSessionScanner") {}
@@ -476,6 +497,95 @@ function antigravityVisibleMessage(
   return null;
 }
 
+interface AntigravityStepProgress {
+  readonly stepIndex: number | undefined;
+  readonly createdAt: string | undefined;
+  readonly focus: string | undefined;
+  readonly toolNames: ReadonlyArray<string>;
+}
+
+interface AntigravityProgressState {
+  awaitingReply: boolean;
+  lastFocus: string | undefined;
+  progress: AntigravityStepProgress | null;
+}
+
+function createAntigravityProgressState(): AntigravityProgressState {
+  return { awaitingReply: false, lastFocus: undefined, progress: null };
+}
+
+function extractAntigravityStepProgress(
+  record: DecodedTranscriptRecord,
+): AntigravityStepProgress | null {
+  if (
+    record.source !== "MODEL" ||
+    record.type !== "PLANNER_RESPONSE" ||
+    (typeof record.content === "string" && record.content.trim().length > 0)
+  ) {
+    return null;
+  }
+  let focus: string | undefined;
+  const toolNames: Array<string> = [];
+  const seenTools = new Set<string>();
+  for (const call of record.tool_calls ?? []) {
+    const name = call.name?.trim();
+    if (!name) continue;
+    if (name === "update_focus") {
+      const candidateFocus = call.args?.focus?.trim();
+      if (candidateFocus) focus = candidateFocus;
+      continue;
+    }
+    if (name === "update_steps" || seenTools.has(name)) continue;
+    seenTools.add(name);
+    toolNames.push(name);
+  }
+  if (record.step_index === undefined && focus === undefined && toolNames.length === 0) {
+    return null;
+  }
+  return {
+    stepIndex: record.step_index,
+    createdAt: record.created_at,
+    focus,
+    toolNames,
+  };
+}
+
+function foldAntigravityProgressState(
+  state: AntigravityProgressState,
+  record: DecodedTranscriptRecord,
+): void {
+  const visible = antigravityVisibleMessage(record);
+  if (visible !== null) {
+    if (visible.role === "user") {
+      state.awaitingReply = true;
+      state.lastFocus = undefined;
+      state.progress = null;
+    } else {
+      state.awaitingReply = false;
+      state.lastFocus = undefined;
+      state.progress = null;
+    }
+    return;
+  }
+  if (!state.awaitingReply) return;
+  const step = extractAntigravityStepProgress(record);
+  if (step === null) return;
+  if (step.focus) state.lastFocus = step.focus;
+  state.progress = {
+    stepIndex: step.stepIndex,
+    createdAt: step.createdAt,
+    focus: state.lastFocus,
+    toolNames: step.toolNames,
+  };
+}
+
+function formatAntigravityProgressText(progress: AntigravityStepProgress): string {
+  const stepLabel = progress.stepIndex !== undefined ? ` · Step ${progress.stepIndex}` : "";
+  const focusLabel = progress.focus ? ` · ${progress.focus}` : "";
+  const toolsLabel = progress.toolNames.length > 0 ? ` [${progress.toolNames.join(", ")}]` : "";
+  return `⏳ Antigravity 桌面端执行中${stepLabel}${focusLabel}${toolsLabel}`;
+}
+
 function foldClaudeFields(fields: ClaudeFields, record: DecodedTranscriptRecord): ClaudeFields {
   if (isHiddenClaudeRecord(record)) return fields;
   const model = record.message?.model?.trim();
@@ -669,7 +779,21 @@ export function parseAgentSessionTranscript(
     input.source === "claudeAgent"
       ? records.reduce(foldClaudeFields, emptyClaudeFields)
       : emptyClaudeFields;
-  const thread = parseAgentSessionRecords(input, records, claudeFields, 0);
+  let trailingAntigravityProgress: AntigravityStepProgress | null = null;
+  if (input.source === "antigravity") {
+    const progressState = createAntigravityProgressState();
+    for (const record of records) {
+      foldAntigravityProgressState(progressState, record);
+    }
+    trailingAntigravityProgress = progressState.progress;
+  }
+  const thread = parseAgentSessionRecords(
+    input,
+    records,
+    claudeFields,
+    0,
+    trailingAntigravityProgress,
+  );
   return thread === "empty" ? null : thread;
 }
 
@@ -678,6 +802,7 @@ function parseAgentSessionRecords(
   records: ReadonlyArray<DecodedTranscriptRecord>,
   claudeFields: ClaudeFields,
   droppedMessageCount: number,
+  trailingAntigravityProgress: AntigravityStepProgress | null = null,
 ): AgentSessionThread | "empty" | null {
   const fallbackTimestamp = DateTime.formatIso(DateTime.makeUnsafe(input.lastActiveAtMs));
   // Claude filenames are session IDs. Codex rollout filenames include extra
@@ -900,6 +1025,19 @@ function parseAgentSessionRecords(
     });
   }
 
+  if (
+    input.source === "antigravity" &&
+    trailingAntigravityProgress != null &&
+    messages.at(-1)?.role === "user"
+  ) {
+    retainMessage({
+      role: "assistant",
+      text: formatAntigravityProgressText(trailingAntigravityProgress),
+      createdAt: normalizeTimestamp(trailingAntigravityProgress.createdAt, fallbackTimestamp),
+      codexResponseUser: false,
+    });
+  }
+
   if (messages.length === 0 && droppedMessageCount === 0) return "empty";
   const visibleMessages = messages.map(
     ({ codexResponseUser: _codexResponseUser, ...message }) => message,
@@ -1105,6 +1243,15 @@ export const make = Effect.gen(function* () {
   const realT3Dirs = {
     baseDir: yield* realPathOf(configuredT3Dirs.baseDir),
     worktreesDir: yield* realPathOf(configuredT3Dirs.worktreesDir),
+  };
+  const configuredScratchRoot = scratchFolderRoot(serverConfig.baseDir, path);
+  const realScratchRoot = yield* realPathOf(configuredScratchRoot);
+  const isConfiguredScratchRoot = (candidatePath: string) => {
+    const normalized = normalizeProjectPathForComparison(candidatePath);
+    return (
+      normalized === normalizeProjectPathForComparison(configuredScratchRoot) ||
+      normalized === normalizeProjectPathForComparison(realScratchRoot)
+    );
   };
   const platform = yield* HostProcess.Platform;
   const isWindows = platform === "win32";
@@ -1555,6 +1702,8 @@ export const make = Effect.gen(function* () {
             );
             let cwd = Option.none<string>();
             let claudeFields = emptyClaudeFields;
+            const antigravityProgress =
+              source === "antigravity" ? createAntigravityProgressState() : null;
             let historyBytes = prefix?.historyBytes ?? 0;
             let recordBytes = 0;
             let bytesRead = 0;
@@ -1586,6 +1735,9 @@ export const make = Effect.gen(function* () {
                 }
                 if (source === "claudeAgent") {
                   claudeFields = foldClaudeFields(claudeFields, decoded.value);
+                }
+                if (antigravityProgress !== null) {
+                  foldAntigravityProgressState(antigravityProgress, decoded.value);
                 }
                 if (shouldRetainDecodedRecord(source, decoded.value)) {
                   if (usesRecentWindow) {
@@ -1661,6 +1813,7 @@ export const make = Effect.gen(function* () {
                   droppedMessageCount: recentHistory.droppedMessageCount(),
                   cwd,
                   claudeFields,
+                  trailingAntigravityProgress: antigravityProgress?.progress ?? null,
                   historyBytes,
                 }
               : null;
@@ -2010,7 +2163,7 @@ export const make = Effect.gen(function* () {
       if (conversationId.length === 0) continue;
       const rawWorkspaces = typeof row.workspace_uris === "string" ? row.workspace_uris : "";
       const workspaces = parseAntigravityWorkspaceUris(rawWorkspaces, isWindows);
-      if (workspaces.length === 0) continue;
+      const effectiveWorkspaces = workspaces.length > 0 ? workspaces : [configuredScratchRoot];
 
       const candidatePaths: ReadonlyArray<{
         readonly filePath: string;
@@ -2071,7 +2224,7 @@ export const make = Effect.gen(function* () {
 
       const title = typeof row.title === "string" ? row.title.trim() : "";
       const identity = transcriptIdentity(resolvedCandidate.filePath, resolvedCandidate.stats);
-      for (const [wsIndex, cwd] of workspaces.entries()) {
+      for (const [wsIndex, cwd] of effectiveWorkspaces.entries()) {
         transcripts.push({
           filePath: resolvedCandidate.filePath,
           mtimeMs: resolvedCandidate.mtimeMs,
@@ -2234,7 +2387,9 @@ export const make = Effect.gen(function* () {
     }));
   });
 
-  const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* () {
+  const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* (
+    sources: ReadonlyArray<AgentSessionSource> = ["claudeAgent", "codex", "pi", "antigravity"],
+  ) {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-settings", cause })),
     );
@@ -2259,7 +2414,7 @@ export const make = Effect.gen(function* () {
     let truncated = false;
     let metadataTruncated = false;
 
-    for (const source of ["claudeAgent", "codex", "pi", "antigravity"] as const) {
+    for (const source of sources) {
       const instances: Array<{
         readonly instanceId: ProviderInstanceId;
         readonly config: ProviderInstanceConfig;
@@ -2433,11 +2588,12 @@ export const make = Effect.gen(function* () {
   });
 
   let cachedCandidates: Effect.Success<ReturnType<typeof collectCandidates>> | null = null;
+  let cachedAntigravityCandidates: Effect.Success<ReturnType<typeof collectCandidates>> | null =
+    null;
 
-  const scan: AgentSessionScanner["Service"]["scan"] = Effect.gen(function* () {
-    cachedCandidates = yield* collectCandidates();
-    const { candidates: raw, truncated } = cachedCandidates;
-
+  const buildCandidates = Effect.fn("AgentSessionScanner.buildCandidates")(function* (
+    raw: ReadonlyArray<RawCandidate>,
+  ) {
     const merged = new Map<
       string,
       {
@@ -2451,13 +2607,15 @@ export const make = Effect.gen(function* () {
     const directoryProjects = yield* resolveDirectoryProjects(
       raw.flatMap((candidate) => {
         const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
-        return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
+        return path.isAbsolute(expanded) && !isConfiguredScratchRoot(expanded)
+          ? [path.resolve(expanded)]
+          : [];
       }),
     );
 
     for (const candidate of raw) {
       const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
-      if (!path.isAbsolute(expanded)) continue;
+      if (!path.isAbsolute(expanded) || isConfiguredScratchRoot(expanded)) continue;
       const project = directoryProjects.get(path.resolve(expanded));
       if (project === undefined || project === null) continue;
 
@@ -2525,6 +2683,21 @@ export const make = Effect.gen(function* () {
       return right.lastActiveAt.localeCompare(left.lastActiveAt);
     });
 
+    return candidates;
+  });
+
+  const scan: AgentSessionScanner["Service"]["scan"] = Effect.gen(function* () {
+    cachedCandidates = yield* collectCandidates();
+    cachedAntigravityCandidates = {
+      candidates: cachedCandidates.candidates.filter(
+        (candidate) => candidate.source === "antigravity",
+      ),
+      truncated: cachedCandidates.truncated,
+      metadataTruncated: cachedCandidates.metadataTruncated,
+    };
+    const { candidates: raw, truncated } = cachedCandidates;
+    const candidates = yield* buildCandidates(raw);
+
     return {
       candidates,
       scannedAt: DateTime.formatIso(yield* DateTime.now),
@@ -2532,33 +2705,83 @@ export const make = Effect.gen(function* () {
     };
   });
 
+  const scanAntigravity: NonNullable<AgentSessionScanner["Service"]["scanAntigravity"]> =
+    Effect.gen(function* () {
+      cachedAntigravityCandidates = yield* collectCandidates(["antigravity"]);
+      const { candidates: raw } = cachedAntigravityCandidates;
+      let scratchLastActiveMs: number | null = null;
+      for (const candidate of raw) {
+        const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
+        if (!path.isAbsolute(expanded) || !isConfiguredScratchRoot(path.resolve(expanded))) {
+          continue;
+        }
+        if (
+          candidate.lastActiveAtMs !== null &&
+          (scratchLastActiveMs === null || candidate.lastActiveAtMs > scratchLastActiveMs)
+        ) {
+          scratchLastActiveMs = candidate.lastActiveAtMs;
+        }
+      }
+      return {
+        candidates: yield* buildCandidates(raw),
+        scratchLastActiveAt:
+          scratchLastActiveMs === null
+            ? null
+            : DateTime.formatIso(DateTime.makeUnsafe(scratchLastActiveMs)),
+      };
+    });
+
   const prepareRecentThreads = Effect.fn("AgentSessionScanner.prepareRecentThreads")(function* (
     workspaceRoot: string,
     completedSources: ReadonlyArray<AgentSessionImportSource>,
+    sources?: ReadonlyArray<AgentSessionSource>,
   ) {
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
-    if (isExcludedProjectPath(root) || isExcludedProjectPath(realRoot, realT3Dirs)) {
+    const isScratchTarget = isConfiguredScratchRoot(root) || isConfiguredScratchRoot(realRoot);
+    if (
+      !isScratchTarget &&
+      (isExcludedProjectPath(root) || isExcludedProjectPath(realRoot, realT3Dirs))
+    ) {
       return Stream.empty;
     }
     const rootIdentity = yield* directoryIdentity(root);
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
 
+    const antigravityOnly =
+      sources !== undefined && sources.length === 1 && sources[0] === "antigravity";
+    let pool = antigravityOnly ? cachedAntigravityCandidates : cachedCandidates;
     // Imports recorded since a budget-truncated collection can free budget for transcripts it cut off.
-    if (cachedCandidates === null || cachedCandidates.metadataTruncated) {
-      cachedCandidates = yield* collectCandidates();
+    if (pool === null || pool.metadataTruncated) {
+      pool = yield* collectCandidates(antigravityOnly ? ["antigravity"] : undefined);
+      if (antigravityOnly) {
+        cachedAntigravityCandidates = pool;
+      } else {
+        cachedCandidates = pool;
+        cachedAntigravityCandidates = {
+          candidates: pool.candidates.filter((candidate) => candidate.source === "antigravity"),
+          truncated: pool.truncated,
+          metadataTruncated: pool.metadataTruncated,
+        };
+      }
     }
-    const { candidates } = cachedCandidates;
+    const candidates =
+      sources === undefined
+        ? pool.candidates
+        : pool.candidates.filter((candidate) => sources.includes(candidate.source));
 
     // The scan counts a linked worktree's sessions toward its main checkout, so import them with it.
-    const candidateDirectories = candidates.flatMap((candidate) => {
-      const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
-      return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
-    });
+    const candidateDirectories = isScratchTarget
+      ? []
+      : candidates.flatMap((candidate) => {
+          const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
+          return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
+        });
     const directoryProjects = yield* resolveDirectoryProjects(candidateDirectories);
     const belongsToRoot = Effect.fn("AgentSessionScanner.belongsToRoot")(function* (
       resolved: string,
     ) {
+      if (isScratchTarget) return isConfiguredScratchRoot(resolved);
       if ((yield* directoryIdentity(resolved)) === rootIdentity) return true;
       if (!directoryProjects.has(resolved)) {
         const project = (yield* resolveDirectoryProjects([resolved])).get(resolved) ?? null;
@@ -2570,6 +2793,7 @@ export const make = Effect.gen(function* () {
     const rootWorktree = Effect.fn("AgentSessionScanner.rootWorktree")(function* (
       resolved: string,
     ) {
+      if (isScratchTarget) return null;
       const known = worktreesByDirectory.get(resolved);
       if (known !== undefined) return known;
       const gitDir =
@@ -2609,6 +2833,7 @@ export const make = Effect.gen(function* () {
       readonly transcript: RawCandidate["transcripts"][number] & { readonly mtimeMs: number };
     }> = [];
     for (const candidate of candidates) {
+      if (isScratchTarget && candidate.source !== "antigravity") continue;
       const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
       if (!path.isAbsolute(expanded)) continue;
       const resolved = path.resolve(expanded);
@@ -2882,6 +3107,7 @@ export const make = Effect.gen(function* () {
               : [...inheritedRecords, ...snapshot.records],
             snapshot.claudeFields,
             snapshot.droppedMessageCount,
+            snapshot.trailingAntigravityProgress,
           );
           if (parsedThread === "empty") {
             // null means an unreadable history base, which may hold the conversation.
@@ -2935,9 +3161,10 @@ export const make = Effect.gen(function* () {
   const recentThreads: AgentSessionScanner["Service"]["recentThreads"] = (
     workspaceRoot,
     completedSources = [],
-  ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources));
+    sources,
+  ) => Stream.unwrap(prepareRecentThreads(workspaceRoot, completedSources, sources));
 
-  return AgentSessionScanner.of({ scan, recentThreads });
+  return AgentSessionScanner.of({ scan, scanAntigravity, recentThreads });
 });
 
 export const layer = Layer.effect(AgentSessionScanner, make).pipe(

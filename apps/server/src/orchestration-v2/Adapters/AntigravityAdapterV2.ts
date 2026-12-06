@@ -173,11 +173,13 @@ export function makeAntigravityAcpAdapterFlavor(
       const spawnedAt = yield* Clock.currentTimeMillis;
       let profileMcpChecked = profileDirectory === undefined;
       let stopProfileMcpWait: Deferred.Deferred<void> | undefined;
+      const resumeSessionId = input.resumeSessionId?.replace(/:\d+$/, "");
       const runtime = yield* options
         .withProcess(
           Scope.close(scope, Exit.void),
           options.makeRuntime({
             ...input,
+            ...(resumeSessionId === undefined ? {} : { resumeSessionId }),
             clientFileReads: true,
             sessionSystemPromptAppend: PULL_REQUEST_LINKING_INSTRUCTIONS,
           }),
@@ -259,9 +261,7 @@ export function makeAntigravityAcpAdapterFlavor(
             Effect.tap(
               (started) =>
                 options.onSessionStarted?.(started, input.cwd, {
-                  resumed:
-                    input.resumeSessionId !== undefined &&
-                    started.sessionId === input.resumeSessionId,
+                  resumed: resumeSessionId !== undefined && started.sessionId === resumeSessionId,
                 }) ?? Effect.void,
             ),
           ),

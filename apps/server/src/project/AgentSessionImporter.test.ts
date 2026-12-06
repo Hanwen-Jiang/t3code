@@ -45,6 +45,8 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSessionImporter from "./AgentSessionImporter.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
+import * as AntigravityDesktopSync from "./AntigravityDesktopSync.ts";
+import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
 import * as ProjectService from "./ProjectService.ts";
 
 const projectId = ProjectId.make("agent-session-import-project");
@@ -968,4 +970,259 @@ it.effect("imports an Antigravity session cleanly and stays idempotent on repeat
     expect(runtime.providerName).toBe("antigravity");
     expect(runtime.resumeCursor).toEqual({ threadId: "ag-import-session-1" });
   }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "syncAntigravityDesktopOnce bootstraps projects, updates in-place progress, and respects deleted threads",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const scratchProjectId = ProjectId.make("ag-scratch-project");
+      const workspaceProjectId = ProjectId.make("ag-workspace-project");
+      const activeProjects = new Map<string, ProjectId>();
+      const deletedThread = candidate(
+        ANTIGRAVITY_MODEL_SELECTION,
+        "ag-deleted-session",
+        "antigravity",
+      );
+      const deletedThreadId = importId(deletedThread);
+
+      let phase: "progress" | "settled" = "progress";
+      const makeCandidate = (
+        sessionId: string,
+        messages: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>,
+        size: number,
+        mtimeMs: number,
+      ): AgentSessionScanner.AgentSessionRecentThread => ({
+        _tag: "Importable",
+        source: {
+          provider: "antigravity",
+          providerInstanceId: ANTIGRAVITY_MODEL_SELECTION.instanceId,
+          providerSessionId: sessionId,
+          filePath: `/tmp/ag/${sessionId}.jsonl`,
+          size,
+          mtimeMs,
+          device: 3,
+          inode: sessionId === "ag-ws-1" ? 10 : 20,
+          birthtimeMs: 1,
+        },
+        thread: {
+          source: "antigravity",
+          providerInstanceId: ANTIGRAVITY_MODEL_SELECTION.instanceId,
+          providerSessionId: sessionId,
+          title: sessionId,
+          model: ANTIGRAVITY_DEFAULT_MODEL,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          omittedMessageCount: 0,
+          messages: messages.map((m) => ({ ...m, createdAt: timestamp })),
+        },
+        worktree: null,
+      });
+
+      const scannerLayer = Layer.mock(AgentSessionScanner.AgentSessionScanner)({
+        scan: Effect.succeed({ candidates: [], scannedAt: timestamp }),
+        scanAntigravity: Effect.sync(() => ({
+          candidates: [
+            {
+              path: "/workspace/repo-a",
+              title: "repo-a",
+              sources: ["antigravity"],
+              threadCount: 1,
+              lastActiveAt:
+                phase === "progress" ? "2026-09-01T10:00:01.000Z" : "2026-09-01T10:00:02.000Z",
+              alreadyImported: activeProjects.has("/workspace/repo-a"),
+              git: null,
+            },
+          ],
+          scratchLastActiveAt:
+            phase === "progress" ? "2026-09-01T10:00:01.000Z" : "2026-09-01T10:00:02.000Z",
+        })),
+        recentThreads: (workspaceRoot) => {
+          if (workspaceRoot === "/scratch") {
+            return Stream.fromIterable([
+              makeCandidate(
+                "ag-scratch-1",
+                [
+                  { role: "user", text: "Standalone question" },
+                  { role: "assistant", text: "Standalone answer" },
+                ],
+                120,
+                100,
+              ),
+              deletedThread,
+            ]);
+          }
+          return Stream.fromIterable([
+            makeCandidate(
+              "ag-ws-1",
+              phase === "progress"
+                ? [
+                    { role: "user", text: "Run check" },
+                    { role: "assistant", text: "⏳ Antigravity 桌面端执行中 · Step 2" },
+                  ]
+                : [
+                    { role: "user", text: "Run check" },
+                    { role: "assistant", text: "All checks passed." },
+                  ],
+              phase === "progress" ? 100 : 180,
+              phase === "progress" ? 10 : 20,
+            ),
+          ]);
+        },
+      });
+
+      const projectServiceLayer = Layer.mock(ProjectService.ProjectService)({
+        getById: (id) =>
+          Effect.succeed(
+            id === scratchProjectId
+              ? Option.some({
+                  id: scratchProjectId,
+                  title: "No project",
+                  workspaceRoot: "/scratch",
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                  deletedAt: null,
+                })
+              : id === workspaceProjectId
+                ? Option.some({
+                    id: workspaceProjectId,
+                    title: "repo-a",
+                    workspaceRoot: "/workspace/repo-a",
+                    defaultModelSelection: null,
+                    scripts: [],
+                    createdAt: timestamp,
+                    updatedAt: timestamp,
+                    deletedAt: null,
+                  })
+                : Option.none(),
+          ),
+        getByWorkspaceRoot: (workspaceRoot) =>
+          Effect.succeed(
+            workspaceRoot === "/workspace/repo-a" && activeProjects.has(workspaceRoot)
+              ? Option.some({
+                  id: workspaceProjectId,
+                  title: "repo-a",
+                  workspaceRoot,
+                  defaultModelSelection: null,
+                  scripts: [],
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                  deletedAt: null,
+                })
+              : Option.none(),
+          ),
+        bootstrap: (input) =>
+          Effect.sync(() => {
+            activeProjects.set(input.workspaceRoot, workspaceProjectId);
+            return {
+              project: {
+                id: workspaceProjectId,
+                title: input.title,
+                workspaceRoot: input.workspaceRoot,
+                defaultModelSelection: null,
+                scripts: [],
+                createdAt: timestamp,
+                updatedAt: timestamp,
+                deletedAt: null,
+              },
+              created: true,
+            };
+          }),
+      });
+
+      const importerLayer = AgentSessionImporter.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            persistence,
+            ServerSettings.layerTest(),
+            scannerLayer,
+            projectServiceLayer,
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              getThreadRecords: (threadId, fields) =>
+                projections
+                  .getThreadRecords(threadId, fields)
+                  .pipe(
+                    Effect.mapError(
+                      (cause) => new Orchestrator.OrchestratorProjectionError({ threadId, cause }),
+                    ),
+                  ),
+            }),
+            Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+            ThreadCommandExecutor.layer.pipe(
+              Layer.provide(
+                Layer.mergeAll(persistence, Layer.mock(Orchestrator.OrchestratorV2)({})),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      const sink = yield* EventSink.EventSinkV2;
+      const syncEnv = Layer.mergeAll(
+        scannerLayer,
+        projectServiceLayer,
+        importerLayer,
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+          namedProjectsRoot: "/unused",
+          ensureScratchProject: Effect.succeed({ projectId: scratchProjectId }),
+        }),
+      );
+
+      const syncState = AntigravityDesktopSync.makeAntigravitySyncState();
+      yield* AntigravityDesktopSync.syncAntigravityDesktopOnce(syncState).pipe(
+        Effect.provide(syncEnv),
+      );
+
+      const wsThreadId = ThreadId.make(`import:${ANTIGRAVITY_MODEL_SELECTION.instanceId}:ag-ws-1`);
+      const scratchThreadId = ThreadId.make(
+        `import:${ANTIGRAVITY_MODEL_SELECTION.instanceId}:ag-scratch-1`,
+      );
+
+      const progressRecords = yield* projections.getThreadRecords(wsThreadId, ["messages"]);
+      expect(progressRecords.messages.map((m) => `${m.role}:${m.text}`)).toEqual([
+        "user:Run check",
+        "assistant:⏳ Antigravity 桌面端执行中 · Step 2",
+      ]);
+
+      const scratchRecords = yield* projections.getThreadRecords(scratchThreadId, ["messages"]);
+      expect(scratchRecords.messages.map((m) => `${m.role}:${m.text}`)).toEqual([
+        "user:Standalone question",
+        "assistant:Standalone answer",
+      ]);
+
+      // Delete one imported scratch thread and advance its source metadata; re-sync keeps it deleted.
+      const { thread: toDelete } = yield* projections.getThreadRecords(deletedThreadId, []);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`${deletedThreadId}:deleted`),
+            type: "thread.deleted",
+            threadId: deletedThreadId,
+            providerInstanceId: toDelete.providerInstanceId,
+            occurredAt: now,
+            payload: { ...toDelete, deletedAt: now, updatedAt: now },
+          },
+        ],
+      });
+      deletedThread.source.size = 250;
+      deletedThread.source.mtimeMs = 300;
+
+      // When Antigravity finishes the turn, re-sync replaces progress with the final answer.
+      phase = "settled";
+      yield* AntigravityDesktopSync.syncAntigravityDesktopOnce(syncState).pipe(
+        Effect.provide(syncEnv),
+      );
+
+      // Deleted thread remains deleted even when scratch refreshes.
+      expect((yield* projections.getThread(deletedThreadId)).deletedAt).not.toBeNull();
+
+      const settledRecords = yield* projections.getThreadRecords(wsThreadId, ["messages"]);
+      expect(settledRecords.messages.map((m) => `${m.role}:${m.text}`)).toEqual([
+        "user:Run check",
+        "assistant:All checks passed.",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

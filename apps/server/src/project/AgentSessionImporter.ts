@@ -142,6 +142,11 @@ function historyTruncatedEvent(input: {
   };
 }
 
+export interface AgentSessionImportOptions {
+  readonly sources?: ReadonlyArray<AgentSessionSource>;
+  readonly skipDeletedThreads?: boolean;
+}
+
 const make = Effect.gen(function* () {
   const scanner = yield* AgentSessionScanner.AgentSessionScanner;
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -156,6 +161,7 @@ const make = Effect.gen(function* () {
   const ceiling = settingsService.managedPolicy?.limits?.maxRuntimeMode;
   const importRecentAgentThreads = Effect.fn("importRecentAgentThreadsV2")(function* (
     input: AgentSessionImportInput,
+    options?: AgentSessionImportOptions,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-projects", cause })),
@@ -214,7 +220,11 @@ const make = Effect.gen(function* () {
         ),
       );
     })).flat();
-    const outcomes = scanner.recentThreads(project.workspaceRoot, completedSources);
+    const outcomes = scanner.recentThreads(
+      project.workspaceRoot,
+      completedSources,
+      options?.sources,
+    );
     const importedThreadIds = new Set<ThreadId>();
     let importedCount = 0;
     let skippedCount = 0;
@@ -284,6 +294,13 @@ const make = Effect.gen(function* () {
             if (existing.value.thread.historyOrigin !== "v1_import") {
               return yield* new AgentSessionThreadModifiedError({ threadId });
             }
+          }
+          if (
+            options?.skipDeletedThreads === true &&
+            Option.isSome(existing) &&
+            existing.value.thread.deletedAt !== null
+          ) {
+            return null;
           }
           if (Option.isSome(existing) && existing.value.thread.deletedAt === null) {
             // A transcript can change after the import. A thread without runs holds only

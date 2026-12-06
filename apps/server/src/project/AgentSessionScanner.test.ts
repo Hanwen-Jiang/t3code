@@ -34,6 +34,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
+import { scratchFolderRoot } from "./ManagedProjectFolders.ts";
 
 const makeProjectShell = (workspaceRoot: string): OrchestrationProjectShell => ({
   id: ProjectId.make("project-1"),
@@ -2380,6 +2381,175 @@ describe("parseAgentSessionTranscript", () => {
             });
             expect(repeatWs2.map((outcome) => outcome._tag)).toEqual(["Importable"]);
           }
+        }
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "scans folderless Antigravity chats into scratch root and exposes in-progress turn steps",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const nowMs = Date.parse("2026-08-24T12:00:00.000Z");
+        yield* TestClock.setTime(nowMs);
+        const claudeHomePath = yield* makeTempDir("t3code-ag-scratch-claude-");
+        const codexHomePath = yield* makeTempDir("t3code-ag-scratch-codex-");
+        const antigravityGeminiHome = yield* makeTempDir("t3code-ag-scratch-gemini-");
+        const configBaseDir = yield* makeTempDir("t3code-ag-scratch-base-");
+        const scratchRoot = scratchFolderRoot(configBaseDir, path);
+        const antigravityDir = path.join(antigravityGeminiHome, "antigravity");
+        yield* fileSystem.makeDirectory(antigravityDir, { recursive: true });
+
+        const scratchSessionId = "ag-scratch-1111";
+        const dbPath = path.join(antigravityDir, "conversation_summaries.db");
+        const db = new NodeSqlite.DatabaseSync(dbPath);
+        try {
+          db.exec(`
+            CREATE TABLE conversation_summaries (
+              conversation_id TEXT PRIMARY KEY,
+              title TEXT NOT NULL DEFAULT '',
+              preview TEXT NOT NULL DEFAULT '',
+              step_count INTEGER NOT NULL DEFAULT 0,
+              last_modified_time TEXT NOT NULL DEFAULT '',
+              workspace_uris TEXT NOT NULL DEFAULT '',
+              parent_conversation_id TEXT NOT NULL DEFAULT ''
+            );
+          `);
+          db.prepare(
+            `INSERT INTO conversation_summaries (
+              conversation_id, title, preview, step_count, last_modified_time,
+              workspace_uris, parent_conversation_id
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            scratchSessionId,
+            "Standalone Question",
+            "",
+            3,
+            "2026-08-24 11:55:00+00:00",
+            "",
+            "",
+          );
+        } finally {
+          db.close();
+        }
+
+        const transcriptPath = path.join(
+          antigravityDir,
+          "brain",
+          scratchSessionId,
+          ".system_generated",
+          "logs",
+          "transcript.jsonl",
+        );
+        yield* writeTranscript({
+          filePath: transcriptPath,
+          contents: [
+            JSON.stringify({
+              source: "USER_EXPLICIT",
+              type: "USER_INPUT",
+              created_at: "2026-08-24T11:54:00Z",
+              content: "<USER_REQUEST>\nInvestigate build log\n</USER_REQUEST>",
+            }),
+            JSON.stringify({
+              step_index: 41,
+              source: "MODEL",
+              type: "PLANNER_RESPONSE",
+              created_at: "2026-08-24T11:54:20Z",
+              tool_calls: [
+                { name: "update_focus", args: { focus: "Inspecting build logs" } },
+                { name: "read_file" },
+              ],
+            }),
+          ].join("\n"),
+          mtimeMs: nowMs - 2_000,
+        });
+
+        const scannerLayer = layerScannerTest({
+          claudeHomePath,
+          codexHomePath,
+          antigravityGeminiHome,
+          configBaseDir,
+        });
+
+        const summary = yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          const regular = yield* scanner.scan;
+          expect(regular.candidates).toEqual([]);
+          return yield* scanner.scanAntigravity!;
+        }).pipe(Effect.provide(scannerLayer));
+
+        expect(summary.candidates).toEqual([]);
+        expect(summary.scratchLastActiveAt).toBe("2026-08-24T11:59:58.000Z");
+
+        const inProgressThreads = yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          return yield* scanner.recentThreads(scratchRoot, [], ["antigravity"]).pipe(
+            Stream.runCollect,
+            Effect.map((outcomes) => Array.from(outcomes)),
+          );
+        }).pipe(Effect.provide(scannerLayer));
+
+        expect(inProgressThreads).toHaveLength(1);
+        const firstOutcome = inProgressThreads[0]!;
+        expect(firstOutcome._tag).toBe("Importable");
+        if (firstOutcome._tag === "Importable") {
+          expect(firstOutcome.thread.providerSessionId).toBe(scratchSessionId);
+          expect(firstOutcome.thread.title).toBe("Standalone Question");
+          expect(firstOutcome.thread.messages.map((m) => `${m.role}:${m.text}`)).toEqual([
+            "user:Investigate build log",
+            "assistant:⏳ Antigravity 桌面端执行中 · Step 41 · Inspecting build logs [read_file]",
+          ]);
+        }
+
+        // Appending the final assistant response clears the temporary progress message.
+        yield* writeTranscript({
+          filePath: transcriptPath,
+          contents: [
+            JSON.stringify({
+              source: "USER_EXPLICIT",
+              type: "USER_INPUT",
+              created_at: "2026-08-24T11:54:00Z",
+              content: "<USER_REQUEST>\nInvestigate build log\n</USER_REQUEST>",
+            }),
+            JSON.stringify({
+              step_index: 41,
+              source: "MODEL",
+              type: "PLANNER_RESPONSE",
+              created_at: "2026-08-24T11:54:20Z",
+              tool_calls: [
+                { name: "update_focus", args: { focus: "Inspecting build logs" } },
+                { name: "read_file" },
+              ],
+            }),
+            JSON.stringify({
+              step_index: 42,
+              source: "MODEL",
+              type: "PLANNER_RESPONSE",
+              created_at: "2026-08-24T11:55:00Z",
+              content: "Root cause found in build script.",
+            }),
+          ].join("\n"),
+          mtimeMs: nowMs - 1_000,
+        });
+
+        const settledThreads = yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          yield* scanner.scanAntigravity!;
+          return yield* scanner.recentThreads(scratchRoot, [], ["antigravity"]).pipe(
+            Stream.runCollect,
+            Effect.map((outcomes) => Array.from(outcomes)),
+          );
+        }).pipe(Effect.provide(scannerLayer));
+
+        expect(settledThreads).toHaveLength(1);
+        const settledOutcome = settledThreads[0]!;
+        expect(settledOutcome._tag).toBe("Importable");
+        if (settledOutcome._tag === "Importable") {
+          expect(settledOutcome.thread.messages.map((m) => `${m.role}:${m.text}`)).toEqual([
+            "user:Investigate build log",
+            "assistant:Root cause found in build script.",
+          ]);
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
