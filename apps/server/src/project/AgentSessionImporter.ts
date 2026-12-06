@@ -1,4 +1,5 @@
 import {
+  CommandId,
   DEFAULT_MODEL,
   DEFAULT_MODEL_BY_PROVIDER,
   DEFAULT_PROVIDER_INTERACTION_MODE,
@@ -18,7 +19,9 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
+  type ProjectTrackedFolder,
 } from "@t3tools/contracts";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as Context from "effect/Context";
@@ -145,6 +148,7 @@ function historyTruncatedEvent(input: {
 export interface AgentSessionImportOptions {
   readonly sources?: ReadonlyArray<AgentSessionSource>;
   readonly skipDeletedThreads?: boolean;
+  readonly skipAutoTrackFolders?: boolean;
 }
 
 const make = Effect.gen(function* () {
@@ -226,6 +230,15 @@ const make = Effect.gen(function* () {
       options?.sources,
     );
     const importedThreadIds = new Set<ThreadId>();
+    const discoveredTrackedFolders = new Map<string, ProjectTrackedFolder>();
+    const recordTrackedFolders = (folders: ReadonlyArray<ProjectTrackedFolder> | undefined) => {
+      for (const folder of folders ?? []) {
+        const key = normalizeProjectPathForComparison(folder.path);
+        if (!discoveredTrackedFolders.has(key)) {
+          discoveredTrackedFolders.set(key, folder);
+        }
+      }
+    };
     let importedCount = 0;
     let skippedCount = 0;
 
@@ -241,6 +254,48 @@ const make = Effect.gen(function* () {
         );
         if (outcome._tag === "AlreadyImported") {
           importedThreadIds.add(threadId);
+          recordTrackedFolders(outcome.trackedFolders);
+          const nextTitle = outcome.savedTitle?.trim();
+          if (nextTitle !== undefined && nextTitle.length > 0) {
+            yield* threadCommands
+              .withLock(
+                threadId,
+                Effect.gen(function* () {
+                  const { thread: storedThread, runs } = yield* orchestrator.getThreadRecords(
+                    threadId,
+                    ["runs"],
+                  );
+                  if (
+                    storedThread.projectId !== input.projectId ||
+                    storedThread.deletedAt !== null ||
+                    storedThread.historyOrigin !== "v1_import" ||
+                    runs.length > 0 ||
+                    storedThread.title === nextTitle
+                  ) {
+                    return;
+                  }
+                  const occurredAt = yield* DateTime.now;
+                  const eventId = yield* idAllocator.allocate.event({ threadId });
+                  yield* eventSink.write({
+                    events: [
+                      {
+                        id: eventId,
+                        type: "thread.metadata-updated",
+                        threadId,
+                        providerInstanceId: storedThread.providerInstanceId,
+                        occurredAt,
+                        payload: {
+                          ...storedThread,
+                          title: nextTitle,
+                          updatedAt: occurredAt,
+                        },
+                      },
+                    ],
+                  });
+                }),
+              )
+              .pipe(Effect.ignore);
+          }
           return;
         }
         if (outcome._tag === "Duplicate") {
@@ -302,6 +357,7 @@ const make = Effect.gen(function* () {
           ) {
             return null;
           }
+          recordTrackedFolders(thread.trackedFolders);
           if (Option.isSome(existing) && existing.value.thread.deletedAt === null) {
             // A transcript can change after the import. A thread without runs holds only
             // imported history, so it takes the changed messages; record the transcript
@@ -309,18 +365,29 @@ const make = Effect.gen(function* () {
             const current = yield* threadCommands.withLock(
               threadId,
               Effect.gen(function* () {
-                const { messages: stored, runs } = yield* orchestrator.getThreadRecords(threadId, [
-                  "messages",
-                  "runs",
-                ]);
+                const {
+                  thread: storedThread,
+                  messages: stored,
+                  runs,
+                } = yield* orchestrator.getThreadRecords(threadId, ["messages", "runs"]);
+                const nextTitle = thread.title.trim() === "" ? "Untitled thread" : thread.title;
+                const nextUpdatedAt = dateTime(thread.updatedAt);
+                const titleChanged =
+                  thread.source === "antigravity" && storedThread.title !== nextTitle;
                 const changed = thread.messages.flatMap((message, index) =>
                   stored[index]?.role === message.role && stored[index]?.text === message.text
                     ? []
                     : messageEvents({ threadId, index, message }),
                 );
-                if (changed.length === 0 && stored.length === thread.messages.length) return true;
+                if (
+                  changed.length === 0 &&
+                  stored.length === thread.messages.length &&
+                  !titleChanged
+                ) {
+                  return true;
+                }
                 if (runs.length > 0 || stored.length > thread.messages.length) return false;
-                const events = [
+                const events: Array<OrchestrationV2DomainEvent> = [
                   ...(thread.omittedMessageCount > 0
                     ? [
                         historyTruncatedEvent({
@@ -331,6 +398,25 @@ const make = Effect.gen(function* () {
                       ]
                     : []),
                   ...changed,
+                  ...(thread.source === "antigravity" && (titleChanged || changed.length > 0)
+                    ? [
+                        {
+                          id: EventId.make(`${IMPORT_EVENT_PREFIX}:thread:${threadId}:metadata`),
+                          type: "thread.metadata-updated" as const,
+                          threadId,
+                          providerInstanceId: storedThread.providerInstanceId,
+                          occurredAt: nextUpdatedAt,
+                          payload: {
+                            ...storedThread,
+                            title: nextTitle,
+                            updatedAt: nextUpdatedAt,
+                            ...(storedThread.settledOverride === "settled"
+                              ? { settledAt: nextUpdatedAt }
+                              : {}),
+                          },
+                        },
+                      ]
+                    : []),
                 ];
                 // Import event ids name a message slot, and a slot's later revisions need their own.
                 yield* eventSink.write({
@@ -501,6 +587,33 @@ const make = Effect.gen(function* () {
         }
       }),
     );
+
+    if (options?.skipAutoTrackFolders !== true && discoveredTrackedFolders.size > 0) {
+      const existingTrackedKeys = new Set(
+        (project.trackedFolders ?? []).map((folder) =>
+          normalizeProjectPathForComparison(folder.path),
+        ),
+      );
+      const missingFolders = [...discoveredTrackedFolders.entries()]
+        .filter(([key]) => !existingTrackedKeys.has(key))
+        .map(([, folder]) => folder);
+      if (missingFolders.length > 0) {
+        yield* projects
+          .update({
+            commandId: CommandId.make(`agent-session-track-folders:${yield* randomUuidV4}`),
+            projectId: project.id,
+            trackFolders: missingFolders,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to attach tracked folders during session import", {
+                projectId: project.id,
+                cause,
+              }),
+            ),
+          );
+      }
+    }
 
     return { importedCount, skippedCount } satisfies AgentSessionImportResult;
   });

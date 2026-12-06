@@ -2322,15 +2322,27 @@ describe("parseAgentSessionTranscript", () => {
           codexHomePath,
           antigravityGeminiHome,
         });
-        expect(scanResult.candidates.map((candidate) => candidate.path).toSorted()).toEqual(
-          [workspaceOne, workspaceTwo].toSorted(),
-        );
+        expect(scanResult.candidates.map((candidate) => candidate.path)).toEqual([workspaceOne]);
         expect(
           scanResult.candidates.find((candidate) => candidate.path === workspaceOne)?.threadCount,
         ).toBe(2);
-        expect(
-          scanResult.candidates.find((candidate) => candidate.path === workspaceTwo)?.threadCount,
-        ).toBe(1);
+
+        const agSummary = yield* Effect.gen(function* () {
+          const scanner = yield* AgentSessionScanner.AgentSessionScanner;
+          return yield* scanner.scanAntigravity!;
+        }).pipe(
+          Effect.provide(
+            layerScannerTest({
+              claudeHomePath,
+              codexHomePath,
+              antigravityGeminiHome,
+            }),
+          ),
+        );
+        expect(agSummary.trackedFoldersByRoot?.get(workspaceOne)).toEqual([
+          { path: workspaceTwo, name: path.basename(workspaceTwo) },
+        ]);
+        expect(agSummary.digestsByRoot?.get(workspaceOne)).toEqual(expect.any(String));
 
         const ws1Outcomes = yield* runRecentThreadOutcomes({
           claudeHomePath,
@@ -2348,6 +2360,16 @@ describe("parseAgentSessionTranscript", () => {
           "user:Recover legacy prompt",
           "assistant:Recovered assistant summary",
         ]);
+        const multiThread = ws1Threads.find(
+          (thread) => thread.providerSessionId === multiWsSessionId,
+        );
+        expect(multiThread?.trackedFolders).toEqual([
+          { path: workspaceTwo, name: path.basename(workspaceTwo) },
+        ]);
+        expect(multiThread?.messages.map((message) => message.text)).toEqual([
+          "Sync both repos",
+          "Both workspaces synced.",
+        ]);
 
         const ws2Outcomes = yield* runRecentThreadOutcomes({
           claudeHomePath,
@@ -2355,32 +2377,32 @@ describe("parseAgentSessionTranscript", () => {
           antigravityGeminiHome,
           workspaceRoot: workspaceTwo,
         });
-        expect(ws2Outcomes).toHaveLength(1);
-        const ws2Importable = ws2Outcomes[0]!;
-        expect(ws2Importable._tag).toBe("Importable");
-        if (ws2Importable._tag === "Importable") {
-          expect(ws2Importable.thread.providerSessionId).toBe(`${multiWsSessionId}:1`);
-          expect(ws2Importable.thread.messages.map((message) => message.text)).toEqual([
-            "Sync both repos",
-            "Both workspaces synced.",
-          ]);
+        expect(ws2Outcomes).toEqual([]);
 
-          const ws1Source = ws1Outcomes.find(
+        const ws1Source = ws1Outcomes.find(
+          (outcome) =>
+            outcome._tag === "Importable" && outcome.thread.providerSessionId === multiWsSessionId,
+        );
+        expect(ws1Source?._tag).toBe("Importable");
+        if (ws1Source?._tag === "Importable") {
+          const repeatWs1 = yield* runRecentThreadOutcomes({
+            claudeHomePath,
+            codexHomePath,
+            antigravityGeminiHome,
+            workspaceRoot: workspaceOne,
+            completedSources: [ws1Source.source],
+          });
+          const repeatedMulti = repeatWs1.find(
             (outcome) =>
-              outcome._tag === "Importable" &&
-              outcome.thread.providerSessionId === multiWsSessionId,
+              outcome._tag === "AlreadyImported" &&
+              outcome.source.providerSessionId === multiWsSessionId,
           );
-          expect(ws1Source?._tag).toBe("Importable");
-          if (ws1Source?._tag === "Importable") {
-            const repeatWs2 = yield* runRecentThreadOutcomes({
-              claudeHomePath,
-              codexHomePath,
-              antigravityGeminiHome,
-              workspaceRoot: workspaceTwo,
-              completedSources: [ws1Source.source],
-            });
-            expect(repeatWs2.map((outcome) => outcome._tag)).toEqual(["Importable"]);
-          }
+          expect(repeatedMulti).toEqual({
+            _tag: "AlreadyImported",
+            source: ws1Source.source,
+            savedTitle: "Cross Repo Session",
+            trackedFolders: [{ path: workspaceTwo, name: path.basename(workspaceTwo) }],
+          });
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

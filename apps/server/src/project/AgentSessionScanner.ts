@@ -8,6 +8,7 @@ import {
   AgentSessionScanError,
   ClaudeSettings,
   CodexSettings,
+  PROJECT_TRACKED_FOLDERS_MAX,
   ProviderDriverKind,
   ProviderInstanceId,
   resolveProviderInstanceEnabled,
@@ -15,6 +16,7 @@ import {
   type AgentSessionProjectCandidate,
   type AgentSessionProjectGit,
   type AgentSessionScanResult,
+  type ProjectTrackedFolder,
   type ProviderInstanceConfig,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
@@ -45,6 +47,7 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import { resolveAntigravityUserHome } from "../provider/Drivers/AntigravitySkills.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import { scratchFolderRoot } from "./ManagedProjectFolders.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
@@ -259,6 +262,7 @@ export interface AgentSessionThread {
   readonly updatedAt: string;
   readonly messages: ReadonlyArray<AgentSessionThreadMessage>;
   readonly omittedMessageCount: number;
+  readonly trackedFolders?: ReadonlyArray<ProjectTrackedFolder> | undefined;
 }
 
 export type AgentSessionRecentThread =
@@ -269,13 +273,23 @@ export type AgentSessionRecentThread =
       /** The root's linked worktree the session ran in, or null when it ran in the root. */
       readonly worktree: { readonly path: string; readonly branch: string | null } | null;
     }
-  | { readonly _tag: "AlreadyImported"; readonly source: AgentSessionImportSource }
+  | {
+      readonly _tag: "AlreadyImported";
+      readonly source: AgentSessionImportSource;
+      readonly savedTitle?: string | undefined;
+      readonly trackedFolders?: ReadonlyArray<ProjectTrackedFolder> | undefined;
+    }
   | { readonly _tag: "Duplicate"; readonly source: AgentSessionImportSource }
   | { readonly _tag: "Skipped" };
 
 export interface AntigravityScanSummary {
   readonly candidates: ReadonlyArray<AgentSessionProjectCandidate>;
   readonly scratchLastActiveAt: string | null;
+  readonly digestsByRoot?: ReadonlyMap<string, string> | undefined;
+  readonly scratchDigest?: string | null | undefined;
+  readonly trackedFoldersByRoot?:
+    | ReadonlyMap<string, ReadonlyArray<ProjectTrackedFolder>>
+    | undefined;
 }
 
 export class AgentSessionScanner extends Context.Service<
@@ -300,16 +314,7 @@ interface RawCandidate {
   readonly homePath: string;
   readonly threadCount: number;
   readonly lastActiveAtMs: number | null;
-  readonly transcripts: ReadonlyArray<{
-    readonly filePath: string;
-    readonly mtimeMs: number | null;
-    readonly projectRoots?: ReadonlyArray<string> | undefined;
-    readonly antigravitySessionId?: string | undefined;
-    readonly antigravityRawSessionId?: string | undefined;
-    readonly antigravityTitle?: string | undefined;
-    readonly antigravityCwd?: string | undefined;
-    readonly antigravityFtsFallback?: boolean | undefined;
-  }>;
+  readonly transcripts: ReadonlyArray<TranscriptCandidate>;
 }
 
 interface TranscriptCandidate {
@@ -324,6 +329,8 @@ interface TranscriptCandidate {
   readonly antigravityTitle?: string | undefined;
   readonly antigravityCwd?: string | undefined;
   readonly antigravityFtsFallback?: boolean | undefined;
+  readonly antigravityExtraFolders?: ReadonlyArray<string> | undefined;
+  readonly antigravityIdle?: boolean | undefined;
 }
 
 interface MetadataReadBudget {
@@ -579,11 +586,16 @@ function foldAntigravityProgressState(
   };
 }
 
-function formatAntigravityProgressText(progress: AntigravityStepProgress): string {
+function formatAntigravityProgressText(progress: AntigravityStepProgress, idle = false): string {
   const stepLabel = progress.stepIndex !== undefined ? ` · Step ${progress.stepIndex}` : "";
   const focusLabel = progress.focus ? ` · ${progress.focus}` : "";
   const toolsLabel = progress.toolNames.length > 0 ? ` [${progress.toolNames.join(", ")}]` : "";
-  return `⏳ Antigravity 桌面端执行中${stepLabel}${focusLabel}${toolsLabel}`;
+  const prefix = idle ? "⏹ Antigravity 桌面端已停止" : "⏳ Antigravity 桌面端执行中";
+  return `${prefix}${stepLabel}${focusLabel}${toolsLabel}`;
+}
+
+function formatTranscriptDigest(transcript: TranscriptCandidate): string {
+  return `${transcript.antigravitySessionId ?? transcript.filePath}:${transcript.identity.size}:${transcript.identity.mtimeMs ?? 0}:${transcript.antigravityTitle ?? ""}:${transcript.antigravityIdle === true ? "1" : "0"}:${(transcript.antigravityExtraFolders ?? []).join(",")}`;
 }
 
 function foldClaudeFields(fields: ClaudeFields, record: DecodedTranscriptRecord): ClaudeFields {
@@ -803,6 +815,7 @@ function parseAgentSessionRecords(
   claudeFields: ClaudeFields,
   droppedMessageCount: number,
   trailingAntigravityProgress: AntigravityStepProgress | null = null,
+  antigravityIdle = false,
 ): AgentSessionThread | "empty" | null {
   const fallbackTimestamp = DateTime.formatIso(DateTime.makeUnsafe(input.lastActiveAtMs));
   // Claude filenames are session IDs. Codex rollout filenames include extra
@@ -1032,7 +1045,7 @@ function parseAgentSessionRecords(
   ) {
     retainMessage({
       role: "assistant",
-      text: formatAntigravityProgressText(trailingAntigravityProgress),
+      text: formatAntigravityProgressText(trailingAntigravityProgress, antigravityIdle),
       createdAt: normalizeTimestamp(trailingAntigravityProgress.createdAt, fallbackTimestamp),
       codexResponseUser: false,
     });
@@ -2140,9 +2153,23 @@ export const make = Effect.gen(function* () {
         const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
         try {
           database.exec("PRAGMA busy_timeout = 100");
+          const columns = new Set(
+            database
+              .prepare("PRAGMA table_info(conversation_summaries)")
+              .all()
+              .flatMap((column) => (typeof column.name === "string" ? [column.name] : [])),
+          );
+          const selectColumns = [
+            "conversation_id",
+            "title",
+            "last_modified_time",
+            "workspace_uris",
+            ...(columns.has("status") ? ["status"] : []),
+            ...(columns.has("killed") ? ["killed"] : []),
+          ].join(", ");
           return database
             .prepare(
-              `SELECT conversation_id, title, last_modified_time, workspace_uris
+              `SELECT ${selectColumns}
                FROM conversation_summaries
                WHERE COALESCE(parent_conversation_id, '') = ''
                ORDER BY last_modified_time DESC
@@ -2163,7 +2190,15 @@ export const make = Effect.gen(function* () {
       if (conversationId.length === 0) continue;
       const rawWorkspaces = typeof row.workspace_uris === "string" ? row.workspace_uris : "";
       const workspaces = parseAntigravityWorkspaceUris(rawWorkspaces, isWindows);
-      const effectiveWorkspaces = workspaces.length > 0 ? workspaces : [configuredScratchRoot];
+      const primaryCwd = workspaces[0] ?? configuredScratchRoot;
+      const extraFolders = workspaces.length > 1 ? workspaces.slice(1) : undefined;
+      const isKilled = row.killed === 1 || row.killed === 1n;
+      const status = typeof row.status === "string" ? row.status : "";
+      const antigravityIdle =
+        isKilled ||
+        status === "CASCADE_RUN_STATUS_IDLE" ||
+        status === "CASCADE_RUN_STATUS_CANCELED" ||
+        status === "CASCADE_RUN_STATUS_CANCELLED";
 
       const candidatePaths: ReadonlyArray<{
         readonly filePath: string;
@@ -2224,20 +2259,20 @@ export const make = Effect.gen(function* () {
 
       const title = typeof row.title === "string" ? row.title.trim() : "";
       const identity = transcriptIdentity(resolvedCandidate.filePath, resolvedCandidate.stats);
-      for (const [wsIndex, cwd] of effectiveWorkspaces.entries()) {
-        transcripts.push({
-          filePath: resolvedCandidate.filePath,
-          mtimeMs: resolvedCandidate.mtimeMs,
-          providerInstanceId,
-          homePath,
-          identity,
-          antigravitySessionId: wsIndex === 0 ? conversationId : `${conversationId}:${wsIndex}`,
-          antigravityRawSessionId: conversationId,
-          antigravityTitle: title.length > 0 ? title : undefined,
-          antigravityCwd: cwd,
-          ...(resolvedCandidate.ftsFallback ? { antigravityFtsFallback: true } : {}),
-        });
-      }
+      transcripts.push({
+        filePath: resolvedCandidate.filePath,
+        mtimeMs: resolvedCandidate.mtimeMs,
+        providerInstanceId,
+        homePath,
+        identity,
+        antigravitySessionId: conversationId,
+        antigravityRawSessionId: conversationId,
+        antigravityTitle: title.length > 0 ? title : undefined,
+        antigravityCwd: primaryCwd,
+        ...(resolvedCandidate.ftsFallback ? { antigravityFtsFallback: true } : {}),
+        ...(extraFolders !== undefined ? { antigravityExtraFolders: extraFolders } : {}),
+        ...(antigravityIdle ? { antigravityIdle: true } : {}),
+      });
     }
     return { transcripts, truncated, operationsUsed: operationBudget - operationsRemaining };
   });
@@ -2591,7 +2626,40 @@ export const make = Effect.gen(function* () {
   let cachedAntigravityCandidates: Effect.Success<ReturnType<typeof collectCandidates>> | null =
     null;
 
-  const buildCandidates = Effect.fn("AgentSessionScanner.buildCandidates")(function* (
+  const resolveExtraTrackedFolders = Effect.fn("AgentSessionScanner.resolveExtraTrackedFolders")(
+    function* (workspaceRoot: string, rawFolders: ReadonlyArray<string> | undefined) {
+      if (rawFolders === undefined || rawFolders.length === 0) {
+        return [] as ReadonlyArray<ProjectTrackedFolder>;
+      }
+      const root = path.resolve(expandHomePath(workspaceRoot.trim(), homeDir));
+      const realRoot = yield* realPathOf(root);
+      if (isConfiguredScratchRoot(root) || isConfiguredScratchRoot(realRoot)) {
+        return [] as ReadonlyArray<ProjectTrackedFolder>;
+      }
+      const resolved: Array<ProjectTrackedFolder> = [];
+      const seen = new Set<string>();
+      for (const rawFolder of rawFolders) {
+        const expanded = expandHomePath(rawFolder.trim(), homeDir);
+        if (!path.isAbsolute(expanded)) continue;
+        const folderPath = path.resolve(expanded);
+        if (isConfiguredScratchRoot(folderPath) || isExcludedProjectPath(folderPath)) continue;
+        const stats = yield* statOption(folderPath);
+        if (Option.isNone(stats) || stats.value.type !== "Directory") continue;
+        const real = yield* realPathOf(folderPath);
+        if (isExcludedProjectPath(real, realT3Dirs)) continue;
+        if (isWithinRoot(path, root, folderPath) || isWithinRoot(path, realRoot, real)) continue;
+        if (seen.has(real)) continue;
+        seen.add(real);
+        const name = (path.basename(folderPath).trim() || folderPath).slice(0, 128).trim();
+        if (name.length === 0) continue;
+        resolved.push({ path: folderPath, name });
+        if (resolved.length >= PROJECT_TRACKED_FOLDERS_MAX) break;
+      }
+      return resolved;
+    },
+  );
+
+  const buildCandidatesDetailed = Effect.fn("AgentSessionScanner.buildCandidates")(function* (
     raw: ReadonlyArray<RawCandidate>,
   ) {
     const merged = new Map<
@@ -2602,6 +2670,9 @@ export const make = Effect.gen(function* () {
         threadCount: number;
         lastActiveAtMs: number | null;
         git: AgentSessionProjectGit | null;
+        digestParts: Array<string>;
+        rawExtraFolders: Array<string>;
+        seenExtraFolders: Set<string>;
       }
     >();
     const directoryProjects = yield* resolveDirectoryProjects(
@@ -2613,6 +2684,25 @@ export const make = Effect.gen(function* () {
       }),
     );
 
+    const recordCandidateMetadata = (
+      entry: {
+        digestParts: Array<string>;
+        rawExtraFolders: Array<string>;
+        seenExtraFolders: Set<string>;
+      },
+      candidate: RawCandidate,
+    ) => {
+      for (const transcript of candidate.transcripts) {
+        entry.digestParts.push(formatTranscriptDigest(transcript));
+        for (const extra of transcript.antigravityExtraFolders ?? []) {
+          if (!entry.seenExtraFolders.has(extra)) {
+            entry.seenExtraFolders.add(extra);
+            entry.rawExtraFolders.push(extra);
+          }
+        }
+      }
+    };
+
     for (const candidate of raw) {
       const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
       if (!path.isAbsolute(expanded) || isConfiguredScratchRoot(expanded)) continue;
@@ -2621,13 +2711,18 @@ export const make = Effect.gen(function* () {
 
       const existing = merged.get(project.key);
       if (!existing) {
-        merged.set(project.key, {
+        const entry = {
           path: project.path,
           sources: [candidate.source],
           threadCount: candidate.threadCount,
           lastActiveAtMs: candidate.lastActiveAtMs,
           git: project.git,
-        });
+          digestParts: [] as Array<string>,
+          rawExtraFolders: [] as Array<string>,
+          seenExtraFolders: new Set<string>(),
+        };
+        recordCandidateMetadata(entry, candidate);
+        merged.set(project.key, entry);
         continue;
       }
       if (!existing.sources.includes(candidate.source)) {
@@ -2638,6 +2733,7 @@ export const make = Effect.gen(function* () {
         existing.lastActiveAtMs === null || candidate.lastActiveAtMs === null
           ? (existing.lastActiveAtMs ?? candidate.lastActiveAtMs)
           : Math.max(existing.lastActiveAtMs, candidate.lastActiveAtMs);
+      recordCandidateMetadata(existing, candidate);
     }
 
     // Resolve persisted roots too; transcripts may use different symlinks to the same directory.
@@ -2656,11 +2752,18 @@ export const make = Effect.gen(function* () {
     }
 
     const candidates: Array<AgentSessionProjectCandidate> = [];
+    const digestsByRoot = new Map<string, string>();
+    const trackedFoldersByRoot = new Map<string, ReadonlyArray<ProjectTrackedFolder>>();
     for (const [key, entry] of merged.entries()) {
       const importedProject =
         importedProjectsByRoot.get(normalizeProjectPathForComparison(entry.path)) ??
         importedProjectsByRoot.get(key);
       const candidatePath = importedProject?.workspaceRoot ?? entry.path;
+      digestsByRoot.set(candidatePath, entry.digestParts.toSorted().join("|"));
+      const validExtras = yield* resolveExtraTrackedFolders(candidatePath, entry.rawExtraFolders);
+      if (validExtras.length > 0) {
+        trackedFoldersByRoot.set(candidatePath, validExtras);
+      }
       candidates.push({
         path: candidatePath,
         title: path.basename(candidatePath) || candidatePath,
@@ -2683,8 +2786,11 @@ export const make = Effect.gen(function* () {
       return right.lastActiveAt.localeCompare(left.lastActiveAt);
     });
 
-    return candidates;
+    return { candidates, digestsByRoot, trackedFoldersByRoot };
   });
+
+  const buildCandidates = (raw: ReadonlyArray<RawCandidate>) =>
+    buildCandidatesDetailed(raw).pipe(Effect.map((result) => result.candidates));
 
   const scan: AgentSessionScanner["Service"]["scan"] = Effect.gen(function* () {
     cachedCandidates = yield* collectCandidates();
@@ -2710,6 +2816,7 @@ export const make = Effect.gen(function* () {
       cachedAntigravityCandidates = yield* collectCandidates(["antigravity"]);
       const { candidates: raw } = cachedAntigravityCandidates;
       let scratchLastActiveMs: number | null = null;
+      const scratchDigestParts: Array<string> = [];
       for (const candidate of raw) {
         const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
         if (!path.isAbsolute(expanded) || !isConfiguredScratchRoot(path.resolve(expanded))) {
@@ -2721,13 +2828,21 @@ export const make = Effect.gen(function* () {
         ) {
           scratchLastActiveMs = candidate.lastActiveAtMs;
         }
+        for (const transcript of candidate.transcripts) {
+          scratchDigestParts.push(formatTranscriptDigest(transcript));
+        }
       }
+      const detailed = yield* buildCandidatesDetailed(raw);
       return {
-        candidates: yield* buildCandidates(raw),
+        candidates: detailed.candidates,
         scratchLastActiveAt:
           scratchLastActiveMs === null
             ? null
             : DateTime.formatIso(DateTime.makeUnsafe(scratchLastActiveMs)),
+        digestsByRoot: detailed.digestsByRoot,
+        scratchDigest:
+          scratchDigestParts.length === 0 ? null : scratchDigestParts.toSorted().join("|"),
+        trackedFoldersByRoot: detailed.trackedFoldersByRoot,
       };
     });
 
@@ -2746,7 +2861,6 @@ export const make = Effect.gen(function* () {
       return Stream.empty;
     }
     const rootIdentity = yield* directoryIdentity(root);
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
 
     const antigravityOnly =
       sources !== undefined && sources.length === 1 && sources[0] === "antigravity";
@@ -2765,6 +2879,7 @@ export const make = Effect.gen(function* () {
         };
       }
     }
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const candidates =
       sources === undefined
         ? pool.candidates
@@ -2982,9 +3097,17 @@ export const make = Effect.gen(function* () {
             const sessionKey = `${completedSource.providerInstanceId}\0${completedSource.providerSessionId}`;
             if (importedSessions.has(sessionKey)) return Option.none<AgentSessionRecentThread>();
             importedSessions.add(sessionKey);
+            const extraTracked =
+              candidate.source === "antigravity"
+                ? yield* resolveExtraTrackedFolders(root, transcript.antigravityExtraFolders)
+                : [];
             return Option.some<AgentSessionRecentThread>({
               _tag: "AlreadyImported",
               source: completedSource,
+              ...(candidate.source === "antigravity" && transcript.antigravityTitle !== undefined
+                ? { savedTitle: transcript.antigravityTitle }
+                : {}),
+              ...(extraTracked.length > 0 ? { trackedFolders: extraTracked } : {}),
             });
           }
 
@@ -3034,9 +3157,16 @@ export const make = Effect.gen(function* () {
               return Option.some<AgentSessionRecentThread>({ _tag: "Duplicate", source });
             }
             importedSessions.add(sessionKey);
+            const extraTracked = yield* resolveExtraTrackedFolders(
+              root,
+              transcript.antigravityExtraFolders,
+            );
             return Option.some<AgentSessionRecentThread>({
               _tag: "Importable",
-              thread: fallbackThread,
+              thread:
+                extraTracked.length > 0
+                  ? { ...fallbackThread, trackedFolders: extraTracked }
+                  : fallbackThread,
               source,
               worktree,
             });
@@ -3108,6 +3238,7 @@ export const make = Effect.gen(function* () {
             snapshot.claudeFields,
             snapshot.droppedMessageCount,
             snapshot.trailingAntigravityProgress,
+            transcript.antigravityIdle === true,
           );
           if (parsedThread === "empty") {
             // null means an unreadable history base, which may hold the conversation.
@@ -3144,10 +3275,18 @@ export const make = Effect.gen(function* () {
             return Option.some<AgentSessionRecentThread>({ _tag: "Duplicate", source });
           }
           importedSessions.add(sessionKey);
+          const extraTracked =
+            candidate.source === "antigravity"
+              ? yield* resolveExtraTrackedFolders(root, transcript.antigravityExtraFolders)
+              : [];
+          const threadWithTitle =
+            savedTitle === undefined ? parsedThread : { ...parsedThread, title: savedTitle };
           return Option.some<AgentSessionRecentThread>({
             _tag: "Importable",
             thread:
-              savedTitle === undefined ? parsedThread : { ...parsedThread, title: savedTitle },
+              extraTracked.length > 0
+                ? { ...threadWithTitle, trackedFolders: extraTracked }
+                : threadWithTitle,
             source,
             worktree,
           });

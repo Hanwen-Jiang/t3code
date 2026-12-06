@@ -14,6 +14,7 @@ import {
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderThread,
+  type ProjectTrackedFolder,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
@@ -201,6 +202,7 @@ const makeImporter = Effect.fn(function* (
     readonly workspaceRoot: string;
     readonly scanner: AgentSessionScanner.AgentSessionScanner["Service"];
   },
+  onProjectUpdate?: (input: ProjectService.ProjectUpdateInput) => void,
 ) {
   const sql = yield* SqlClient.SqlClient;
   const events = yield* EventStore.EventStoreV2;
@@ -262,6 +264,21 @@ const makeImporter = Effect.fn(function* (
                 createdAt: timestamp,
                 updatedAt: timestamp,
                 deletedAt: null,
+              }),
+            update: (input) =>
+              Effect.sync(() => {
+                onProjectUpdate?.(input);
+                return {
+                  id: input.projectId,
+                  title: "Project",
+                  workspaceRoot: realScan?.workspaceRoot ?? "/workspace/project",
+                  defaultModelSelection: null,
+                  scripts: [],
+                  trackedFolders: input.trackFolders ?? [],
+                  createdAt: timestamp,
+                  updatedAt: timestamp,
+                  deletedAt: null,
+                };
               }),
           }),
           Layer.mock(Orchestrator.OrchestratorV2)({
@@ -972,14 +989,43 @@ it.effect("imports an Antigravity session cleanly and stays idempotent on repeat
   }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
+it.effect("attaches trackedFolders during manual importRecentAgentThreads", () =>
+  Effect.gen(function* () {
+    const base = candidate(ANTIGRAVITY_MODEL_SELECTION, "ag-tracked-import", "antigravity");
+    const extraFolder: ProjectTrackedFolder = { path: "/workspace/repo-b", name: "repo-b" };
+    const trackedCandidate: AgentSessionScanner.AgentSessionRecentThread = {
+      ...base,
+      thread: { ...base.thread, trackedFolders: [extraFolder] },
+    };
+    const updateCalls: Array<ProjectService.ProjectUpdateInput> = [];
+    const importer = yield* makeImporter(
+      [trackedCandidate],
+      Effect.void,
+      undefined,
+      undefined,
+      ServerSettings.layerTest(),
+      undefined,
+      (input) => updateCalls.push(input),
+    );
+
+    expect(yield* importer.run).toEqual({ importedCount: 1, skippedCount: 0 });
+    expect(updateCalls).toHaveLength(1);
+    expect(updateCalls[0]).toMatchObject({
+      projectId,
+      trackFolders: [extraFolder],
+    });
+  }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
 it.effect(
-  "syncAntigravityDesktopOnce bootstraps projects, updates in-place progress, and respects deleted threads",
+  "syncAntigravityDesktopOnce bootstraps projects, attaches trackedFolders, syncs titles/progress, and respects deleted threads",
   () =>
     Effect.gen(function* () {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const scratchProjectId = ProjectId.make("ag-scratch-project");
       const workspaceProjectId = ProjectId.make("ag-workspace-project");
       const activeProjects = new Map<string, ProjectId>();
+      const trackFolderCalls: Array<ReadonlyArray<ProjectTrackedFolder>> = [];
       const deletedThread = candidate(
         ANTIGRAVITY_MODEL_SELECTION,
         "ag-deleted-session",
@@ -987,9 +1033,10 @@ it.effect(
       );
       const deletedThreadId = importId(deletedThread);
 
-      let phase: "progress" | "settled" = "progress";
+      let phase: "progress" | "settled" | "renamed" = "progress";
       const makeCandidate = (
         sessionId: string,
+        title: string,
         messages: ReadonlyArray<{ readonly role: "user" | "assistant"; readonly text: string }>,
         size: number,
         mtimeMs: number,
@@ -1010,7 +1057,7 @@ it.effect(
           source: "antigravity",
           providerInstanceId: ANTIGRAVITY_MODEL_SELECTION.instanceId,
           providerSessionId: sessionId,
-          title: sessionId,
+          title,
           model: ANTIGRAVITY_DEFAULT_MODEL,
           createdAt: timestamp,
           updatedAt: timestamp,
@@ -1029,19 +1076,24 @@ it.effect(
               title: "repo-a",
               sources: ["antigravity"],
               threadCount: 1,
-              lastActiveAt:
-                phase === "progress" ? "2026-09-01T10:00:01.000Z" : "2026-09-01T10:00:02.000Z",
+              lastActiveAt: "2026-09-01T10:00:01.000Z",
               alreadyImported: activeProjects.has("/workspace/repo-a"),
               git: null,
             },
           ],
           scratchLastActiveAt:
             phase === "progress" ? "2026-09-01T10:00:01.000Z" : "2026-09-01T10:00:02.000Z",
+          digestsByRoot: new Map([["/workspace/repo-a", `${phase}-digest`]]),
+          scratchDigest: `${phase}-scratch`,
+          trackedFoldersByRoot: new Map([
+            ["/workspace/repo-a", [{ path: "/workspace/repo-b", name: "repo-b" }]],
+          ]),
         })),
         recentThreads: (workspaceRoot) => {
           if (workspaceRoot === "/scratch") {
             return Stream.fromIterable([
               makeCandidate(
+                "ag-scratch-1",
                 "ag-scratch-1",
                 [
                   { role: "user", text: "Standalone question" },
@@ -1053,9 +1105,29 @@ it.effect(
               deletedThread,
             ]);
           }
+          if (phase === "renamed") {
+            return Stream.fromIterable([
+              {
+                _tag: "AlreadyImported",
+                source: {
+                  provider: "antigravity",
+                  providerInstanceId: ANTIGRAVITY_MODEL_SELECTION.instanceId,
+                  providerSessionId: "ag-ws-1",
+                  filePath: "/tmp/ag/ag-ws-1.jsonl",
+                  size: 180,
+                  mtimeMs: 20,
+                  device: 3,
+                  inode: 10,
+                  birthtimeMs: 1,
+                },
+                savedTitle: "Final Renamed Title",
+              },
+            ]);
+          }
           return Stream.fromIterable([
             makeCandidate(
               "ag-ws-1",
+              phase === "progress" ? "ag-ws-1" : "Generated Check Title",
               phase === "progress"
                 ? [
                     { role: "user", text: "Run check" },
@@ -1131,6 +1203,21 @@ it.effect(
               created: true,
             };
           }),
+        update: (input) =>
+          Effect.sync(() => {
+            if (input.trackFolders) trackFolderCalls.push(input.trackFolders);
+            return {
+              id: workspaceProjectId,
+              title: "repo-a",
+              workspaceRoot: "/workspace/repo-a",
+              defaultModelSelection: null,
+              scripts: [],
+              trackedFolders: input.trackFolders ?? [],
+              createdAt: timestamp,
+              updatedAt: timestamp,
+              deletedAt: null,
+            };
+          }),
       });
 
       const importerLayer = AgentSessionImporter.layer.pipe(
@@ -1176,6 +1263,8 @@ it.effect(
         Effect.provide(syncEnv),
       );
 
+      expect(trackFolderCalls).toEqual([[{ path: "/workspace/repo-b", name: "repo-b" }]]);
+
       const wsThreadId = ThreadId.make(`import:${ANTIGRAVITY_MODEL_SELECTION.instanceId}:ag-ws-1`);
       const scratchThreadId = ThreadId.make(
         `import:${ANTIGRAVITY_MODEL_SELECTION.instanceId}:ag-scratch-1`,
@@ -1210,13 +1299,13 @@ it.effect(
       deletedThread.source.size = 250;
       deletedThread.source.mtimeMs = 300;
 
-      // When Antigravity finishes the turn, re-sync replaces progress with the final answer.
+      // Digest changes even when lastActiveAt stays identical; updates messages and title without re-adding removed folders.
       phase = "settled";
       yield* AntigravityDesktopSync.syncAntigravityDesktopOnce(syncState).pipe(
         Effect.provide(syncEnv),
       );
 
-      // Deleted thread remains deleted even when scratch refreshes.
+      expect(trackFolderCalls).toHaveLength(1);
       expect((yield* projections.getThread(deletedThreadId)).deletedAt).not.toBeNull();
 
       const settledRecords = yield* projections.getThreadRecords(wsThreadId, ["messages"]);
@@ -1224,5 +1313,13 @@ it.effect(
         "user:Run check",
         "assistant:All checks passed.",
       ]);
+      expect(settledRecords.thread.title).toBe("Generated Check Title");
+
+      // AlreadyImported title updates still propagate in-place on subsequent ticks.
+      phase = "renamed";
+      yield* AntigravityDesktopSync.syncAntigravityDesktopOnce(syncState).pipe(
+        Effect.provide(syncEnv),
+      );
+      expect((yield* projections.getThread(wsThreadId)).title).toBe("Final Renamed Title");
     }).pipe(Effect.scoped, Effect.provide(persistence)),
 );

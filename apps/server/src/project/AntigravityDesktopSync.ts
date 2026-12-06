@@ -9,6 +9,7 @@ import {
   ProviderDriverKind,
   resolveProviderInstanceEnabled,
   type AgentSessionProjectCandidate,
+  type ProjectTrackedFolder,
   type ProviderInstanceConfig,
   type ServerSettings,
 } from "@t3tools/contracts";
@@ -16,6 +17,7 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -40,18 +42,20 @@ import * as ManagedProjectFolders from "./ManagedProjectFolders.ts";
 import * as ProjectService from "./ProjectService.ts";
 
 const POLL_INTERVAL = Duration.seconds(2);
-const WATCHED_RECENT_CONVERSATIONS = 8;
+const WATCHED_RECENT_CONVERSATIONS = 20;
 const decodeAntigravitySettings = Schema.decodeUnknownOption(AntigravitySettings);
 
 export interface AntigravitySyncState {
   readonly lastSyncedByRoot: Map<string, string | null>;
   scratchLastActiveAt: string | null;
+  readonly syncedTrackedFoldersByRoot: Map<string, Set<string>>;
 }
 
 export function makeAntigravitySyncState(): AntigravitySyncState {
   return {
     lastSyncedByRoot: new Map(),
     scratchLastActiveAt: null,
+    syncedTrackedFoldersByRoot: new Map(),
   };
 }
 
@@ -208,9 +212,12 @@ export const syncAntigravityDesktopOnce = Effect.fn("AntigravityDesktopSync.sync
   const syncCandidate = Effect.fn("AntigravityDesktopSync.syncCandidate")(function* (
     candidate: AgentSessionProjectCandidate,
   ) {
+    const candidateDigest =
+      summary.digestsByRoot?.get(candidate.path) ??
+      `${candidate.threadCount}:${candidate.lastActiveAt ?? ""}`;
     if (
       state.lastSyncedByRoot.has(candidate.path) &&
-      state.lastSyncedByRoot.get(candidate.path) === candidate.lastActiveAt
+      state.lastSyncedByRoot.get(candidate.path) === candidateDigest
     ) {
       return;
     }
@@ -218,13 +225,15 @@ export const syncAntigravityDesktopOnce = Effect.fn("AntigravityDesktopSync.sync
       ? projects.getById(candidate.projectId, { includeDeleted: true })
       : projects.getByWorkspaceRoot(candidate.path, { includeDeleted: true });
     if (Option.isSome(existing) && existing.value.deletedAt !== null) {
-      state.lastSyncedByRoot.set(candidate.path, candidate.lastActiveAt);
+      state.lastSyncedByRoot.set(candidate.path, candidateDigest);
       return;
     }
 
     let projectId: ProjectId;
+    let projectTrackedFolders: ReadonlyArray<ProjectTrackedFolder> = [];
     if (Option.isSome(existing)) {
       projectId = existing.value.id;
+      projectTrackedFolders = existing.value.trackedFolders ?? [];
     } else {
       const id = ProjectId.make(yield* randomUuidV4);
       const bootstrapped = yield* projects
@@ -238,19 +247,55 @@ export const syncAntigravityDesktopOnce = Effect.fn("AntigravityDesktopSync.sync
           Effect.catchTags({
             ProjectConflictError: (conflict) =>
               Effect.succeed({
-                project: { id: conflict.conflictingProjectId },
+                project: { id: conflict.conflictingProjectId, trackedFolders: undefined },
                 created: false,
               }),
           }),
         );
       projectId = bootstrapped.project.id;
+      projectTrackedFolders = bootstrapped.project.trackedFolders ?? [];
+    }
+
+    const extraFolders = summary.trackedFoldersByRoot?.get(candidate.path) ?? [];
+    if (extraFolders.length > 0) {
+      let syncedSet = state.syncedTrackedFoldersByRoot.get(candidate.path);
+      if (syncedSet === undefined) {
+        syncedSet = new Set<string>();
+        state.syncedTrackedFoldersByRoot.set(candidate.path, syncedSet);
+      }
+      const existingTracked = new Set(
+        projectTrackedFolders.map((folder) => normalizeProjectPathForComparison(folder.path)),
+      );
+      const foldersToTrack = extraFolders.filter((folder) => {
+        const key = normalizeProjectPathForComparison(folder.path);
+        return !syncedSet.has(key) && !existingTracked.has(key);
+      });
+      for (const folder of extraFolders) {
+        syncedSet.add(normalizeProjectPathForComparison(folder.path));
+      }
+      if (foldersToTrack.length > 0) {
+        yield* projects
+          .update({
+            commandId: CommandId.make(`antigravity-sync-folders:${yield* randomUuidV4}`),
+            projectId,
+            trackFolders: foldersToTrack,
+          })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to attach Antigravity workspace folders", {
+                projectId,
+                cause,
+              }),
+            ),
+          );
+      }
     }
 
     yield* importer.importRecentAgentThreads(
       { projectId },
-      { sources: ["antigravity"], skipDeletedThreads: true },
+      { sources: ["antigravity"], skipDeletedThreads: true, skipAutoTrackFolders: true },
     );
-    state.lastSyncedByRoot.set(candidate.path, candidate.lastActiveAt);
+    state.lastSyncedByRoot.set(candidate.path, candidateDigest);
   });
 
   for (const candidate of summary.candidates) {
@@ -264,15 +309,13 @@ export const syncAntigravityDesktopOnce = Effect.fn("AntigravityDesktopSync.sync
     );
   }
 
-  if (
-    summary.scratchLastActiveAt !== null &&
-    summary.scratchLastActiveAt !== state.scratchLastActiveAt
-  ) {
+  const scratchDigest = summary.scratchDigest ?? summary.scratchLastActiveAt;
+  if (scratchDigest !== null && scratchDigest !== state.scratchLastActiveAt) {
     const syncedScratch = yield* managedFolders.ensureScratchProject.pipe(
       Effect.flatMap(({ projectId }) =>
         importer.importRecentAgentThreads(
           { projectId },
-          { sources: ["antigravity"], skipDeletedThreads: true },
+          { sources: ["antigravity"], skipDeletedThreads: true, skipAutoTrackFolders: true },
         ),
       ),
       Effect.as(true),
@@ -283,7 +326,7 @@ export const syncAntigravityDesktopOnce = Effect.fn("AntigravityDesktopSync.sync
       ),
     );
     if (syncedScratch) {
-      state.scratchLastActiveAt = summary.scratchLastActiveAt;
+      state.scratchLastActiveAt = scratchDigest;
     }
   }
 });
