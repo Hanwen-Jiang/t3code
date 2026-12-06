@@ -54,6 +54,7 @@ import {
   buildAntigravityAcpSpawnInput,
   isAntigravitySignInRequiredError,
   prepareAntigravityProfile,
+  resolveAntigravityDataDirName,
   resolveAntigravityInstanceDirectories,
   type AntigravityAuthConfig,
 } from "../antigravityAuthSupport.ts";
@@ -245,6 +246,12 @@ export const AntigravityDriver: ProviderDriver<
       ),
     );
     const profileDirectory = directories.profile;
+    const shareDesktopProfile =
+      settings.shareDesktopProfile && antigravityAuthUsesBrowser(auth.authMethod);
+    const effectiveProfileDirectory = shareDesktopProfile
+      ? path.join(userHome, ".gemini")
+      : profileDirectory;
+    const appDataDirName = resolveAntigravityDataDirName(shareDesktopProfile);
     // Only a session reports whether agy offers Auto, so keep the last answer across restarts.
     const runtimeModesPath = path.join(profileDirectory, "t3-runtime-modes.json");
     const rememberedRuntimeModes = yield* fileSystem.readFileString(runtimeModesPath).pipe(
@@ -374,10 +381,11 @@ export const AntigravityDriver: ProviderDriver<
         ),
       );
       const profile = yield* prepareAntigravityProfile({
-        profileDirectory,
+        profileDirectory: effectiveProfileDirectory,
         baseEnv: processEnvironment,
         auth,
         userHome,
+        shareDesktopProfile,
       }).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
@@ -535,9 +543,10 @@ export const AntigravityDriver: ProviderDriver<
       let sessionId: string | undefined;
       yield* Effect.addFinalizer(() =>
         removeAntigravitySessionFiles({
-          profileDirectory,
+          profileDirectory: effectiveProfileDirectory,
           sessionId,
           cwd,
+          appDataDirName,
         }).pipe(
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
@@ -803,7 +812,7 @@ export const AntigravityDriver: ProviderDriver<
           Effect.catch(() => Effect.logWarning("Could not save Antigravity permission modes.")),
         ),
       ...(rememberedMetadata ? { rememberedMetadata } : {}),
-      supportsTextGeneration: isAntigravityTextGenerationAvailable(profileDirectory).pipe(
+      supportsTextGeneration: isAntigravityTextGenerationAvailable(effectiveProfileDirectory).pipe(
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, path),
         Effect.orElseSucceed(() => false),
@@ -831,7 +840,8 @@ export const AntigravityDriver: ProviderDriver<
           (snapshot) => snapshot.slashCommands?.some((command) => command.name === "goal") === true,
         ),
       ),
-      profileDirectory,
+      profileDirectory: effectiveProfileDirectory,
+      appDataDirName,
       onSessionStarted: (started, cwd, session) =>
         provider
           .onSessionStarted(started, cwd, session)
@@ -853,7 +863,8 @@ export const AntigravityDriver: ProviderDriver<
         }),
     });
     const textGeneration = yield* makeAntigravityTextGeneration({
-      profileDirectory,
+      profileDirectory: effectiveProfileDirectory,
+      appDataDirName,
       defaultModel,
       withProcess: authFlow.withProcess,
       makeRuntime: (cwd) =>
@@ -927,7 +938,11 @@ export const AntigravityDriver: ProviderDriver<
       snapshotForCwd: (cwd) =>
         !enabled
           ? provider.snapshot.getSnapshot
-          : discoverAntigravitySkills({ cwd, userHome, profileDirectory }).pipe(
+          : discoverAntigravitySkills({
+              cwd,
+              userHome,
+              profileDirectory: effectiveProfileDirectory,
+            }).pipe(
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
               Effect.flatMap((skills) => provider.snapshotForCwd(cwd, skills)),

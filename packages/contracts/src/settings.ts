@@ -930,6 +930,18 @@ export const AntigravitySettings = makeProviderSettingsSchema(
         },
       }),
     ),
+    shareDesktopProfile: Schema.Boolean.pipe(
+      Schema.withDecodingDefault(Effect.succeed(false)),
+      Schema.annotateKey({
+        title: "Share desktop profile",
+        description:
+          "Use your local ~/.gemini/antigravity profile so T3 Code shares Google sign-in and resumes desktop sessions directly.",
+        providerSettingsForm: {
+          control: "switch",
+          visibleWhen: { field: "authMethod", values: ["oauth-personal", "oauth-business"] },
+        },
+      }),
+    ),
     apiKey: SettingsSecretValue.pipe(
       secretSetting,
       Schema.withDecodingDefault(Effect.succeed("")),
@@ -982,7 +994,16 @@ export const AntigravitySettings = makeProviderSettingsSchema(
       Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
     ),
   },
-  { order: ["authMethod", "apiKey", "gcpProject", "gcpLocation", "binaryPath"] },
+  {
+    order: [
+      "authMethod",
+      "shareDesktopProfile",
+      "apiKey",
+      "gcpProject",
+      "gcpLocation",
+      "binaryPath",
+    ],
+  },
 );
 export type AntigravitySettings = typeof AntigravitySettings.Type;
 

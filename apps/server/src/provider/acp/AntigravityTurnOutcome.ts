@@ -11,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
+import { ANTIGRAVITY_ACP_DATA_DIR } from "../antigravityAuthSupport.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
@@ -288,8 +289,6 @@ function turnFailure(
     : reusable(failure);
 }
 
-const conversationSegments = ["antigravity-acp", "conversations"];
-
 type PromptOutcomeCheck = (
   result: EffectAcpSchema.PromptResponse,
   options?: { readonly retired?: boolean },
@@ -315,22 +314,24 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   profileDirectory: string,
   sessionId: string,
   turnStart?: PromptOutcomeCheck,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ) {
   const typedOnly: PromptOutcomeCheck = (result) =>
     DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
-  const segments = [...conversationSegments, `${sessionId}.db`];
+  const segments = [appDataDirName, "conversations"];
+  const databaseSegments = [...segments, `${sessionId}.db`];
   const before = yield* Effect.tryPromise({
     try: async () => {
       const root = await antigravityProfileRoot(profileDirectory);
       if (root === undefined) return undefined;
-      if ((await antigravityManagedPath(root, conversationSegments, "directory")) === undefined) {
+      if ((await antigravityManagedPath(root, segments, "directory")) === undefined) {
         return undefined;
       }
-      const database = await antigravityManagedPath(root, segments, "file");
+      const database = await antigravityManagedPath(root, databaseSegments, "file");
       // A path that exists but fails the proof is a link or other foreign entry.
       if (database === undefined) {
-        const present = await NodeFSP.lstat(NodePath.join(root, ...segments)).then(
+        const present = await NodeFSP.lstat(NodePath.join(root, ...databaseSegments)).then(
           () => true,
           () => false,
         );
@@ -346,7 +347,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   }
   const startIndex =
     before.startIndex ??
-    (yield* readSteps(NodePath.join(before.root, ...segments), lastStepIndex).pipe(
+    (yield* readSteps(NodePath.join(before.root, ...databaseSegments), lastStepIndex).pipe(
       Effect.map((index) => index ?? -1),
       Effect.orElseSucceed(() => undefined),
     ));
@@ -373,7 +374,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   ) {
     // The same file as before the prompt, or one this prompt created, still unlinked.
     const after = yield* Effect.tryPromise({
-      try: () => antigravityManagedPath(before.root, segments, "file"),
+      try: () => antigravityManagedPath(before.root, databaseSegments, "file"),
       catch: sessionLogError,
     }).pipe(Effect.orElseSucceed(() => undefined));
     const sameFile =

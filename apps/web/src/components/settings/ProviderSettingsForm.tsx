@@ -111,6 +111,13 @@ const PACKAGE_FIELD_TEXT: ReadonlyMap<string, string | Msg> = new Map([
   ["Auto-compact after", msg("Auto-compact after")],
   ["Compact idle threads", msg("Compact idle threads")],
   ["Sign-in method", msg("Sign-in method")],
+  ["Share desktop profile", msg("Share desktop profile")],
+  [
+    "Use your local ~/.gemini/antigravity profile so T3 Code shares Google sign-in and resumes desktop sessions directly.",
+    msg(
+      "Use your local ~/.gemini/antigravity profile so T3 Code shares Google sign-in and resumes desktop sessions directly.",
+    ),
+  ],
   ["API key", msg("API key")],
   ["GCP project", msg("GCP project")],
   ["GCP location", msg("GCP location")],

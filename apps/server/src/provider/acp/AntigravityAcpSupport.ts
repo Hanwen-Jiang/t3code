@@ -22,6 +22,7 @@ import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
 
 import {
+  ANTIGRAVITY_ACP_DATA_DIR,
   makeAntigravityStderrHandler,
   makeAntigravityStdoutTransform,
 } from "../antigravityAuthSupport.ts";
@@ -585,7 +586,11 @@ const decodeAntigravityMcpConfig = Schema.decodeEffect(
  * `antigravity-acp/mcp/<server>/` once a server lists its tools; a broken server costs the cap.
  */
 export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravityProfileMcpServers")(
-  function* (profileDirectory: string, spawnedAt: number) {
+  function* (
+    profileDirectory: string,
+    spawnedAt: number,
+    appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
+  ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const config = yield* fs
@@ -596,7 +601,7 @@ export const waitForAntigravityProfileMcpServers = Effect.fn("waitForAntigravity
       .filter(([, server]) => server.disabled !== true)
       .map(([name]) => name);
     const loaded = (name: string) =>
-      fs.stat(path.join(profileDirectory, "antigravity-acp", "mcp", name)).pipe(
+      fs.stat(path.join(profileDirectory, appDataDirName, "mcp", name)).pipe(
         Effect.map((info) => Option.exists(info.mtime, (mtime) => mtime.getTime() >= spawnedAt)),
         Effect.orElseSucceed(() => false),
       );

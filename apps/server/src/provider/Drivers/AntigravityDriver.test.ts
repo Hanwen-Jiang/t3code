@@ -977,4 +977,33 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
         yield* h.assertClosed;
       }),
   );
+
+  it.effect.skipIf(windowsHost)(
+    "launches agy acp against ~/.gemini/antigravity when shareDesktopProfile is enabled",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const tempHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-ag-shared-home-" });
+        const h = yield* makeHarness({
+          config: { shareDesktopProfile: true },
+          environment: [{ name: "HOME", value: tempHome }],
+        });
+        yield* h.refresh();
+
+        const agentLaunches = h.launches.filter((launch) => launch.agent);
+        expect(agentLaunches.length).toBeGreaterThan(0);
+        for (const launch of agentLaunches) {
+          expect(launch.args).toEqual([
+            "acp",
+            "--gemini-dir",
+            h.path.join(tempHome, ".gemini"),
+            "--app-data-dir",
+            "antigravity",
+          ]);
+          expect(launch.profileDirectory).toBe(h.path.join(tempHome, ".gemini"));
+          expect(launch.forceFileStorage).toBeUndefined();
+        }
+        yield* h.assertClosed;
+      }),
+  );
 });

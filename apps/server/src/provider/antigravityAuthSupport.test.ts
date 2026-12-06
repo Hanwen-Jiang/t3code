@@ -576,4 +576,49 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       });
     }),
   );
+
+  it.effect("shares the desktop profile without overwriting existing settings or rules files", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const temporaryDirectory = yield* fs.makeTempDirectoryScoped();
+      const geminiHome = path.join(temporaryDirectory, "home", ".gemini");
+      const desktopDataDir = path.join(geminiHome, "antigravity");
+      const existingSettingsPath = path.join(desktopDataDir, "settings.json");
+      const existingAgentsPath = path.join(geminiHome, "AGENTS.md");
+      yield* fs.makeDirectory(desktopDataDir, { recursive: true });
+      yield* fs.writeFileString(existingSettingsPath, '{"desktopOwned":true}');
+      yield* fs.writeFileString(existingAgentsPath, "desktop agents rules");
+
+      const profile = yield* prepareAntigravityProfile({
+        profileDirectory: geminiHome,
+        userHome: path.join(temporaryDirectory, "home"),
+        shareDesktopProfile: true,
+      });
+
+      expect(profile.geminiHome).toBe(geminiHome);
+      expect(profile.acpDirectory).toBe(desktopDataDir);
+      expect(profile.sharedDesktop).toBe(true);
+      expect(profile.appDataDirName).toBe("antigravity");
+      expect(yield* fs.readFileString(existingSettingsPath)).toBe('{"desktopOwned":true}');
+      expect(yield* fs.readFileString(existingAgentsPath)).toBe("desktop agents rules");
+
+      const spawn = buildAntigravityAcpSpawnInput({
+        installation: { executablePath: "/usr/bin/agy" },
+        profile,
+        cwd: temporaryDirectory,
+        baseEnv: { PATH: "/usr/bin" },
+      });
+      expect(spawn.args).toEqual([
+        "acp",
+        "--gemini-dir",
+        geminiHome,
+        "--app-data-dir",
+        "antigravity",
+      ]);
+      expect(spawn.env?.SSH_CONNECTION).toBeUndefined();
+      expect(spawn.env?.AGY_ACP_FORCE_FILE_STORAGE).toBeUndefined();
+      expect(spawn.env?.GEMINI_HOME).toBe(geminiHome);
+    }),
+  );
 });

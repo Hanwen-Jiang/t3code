@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
+import { ANTIGRAVITY_ACP_DATA_DIR } from "../antigravityAuthSupport.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 import {
   boundAntigravityToolText,
@@ -946,12 +947,13 @@ async function readChildTranscriptRaw(
   profileRoot: string,
   child: InvokeRecord["children"][number],
   byteCap: number,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ) {
   const expected = (
     await antigravityManagedPath(
       profileRoot,
       [
-        "antigravity-acp",
+        appDataDirName,
         "brain",
         child.conversationId,
         ".system_generated",
@@ -1002,8 +1004,9 @@ async function readChildTranscript(
   child: InvokeRecord["children"][number],
   prompt: string,
   byteCap: number,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ) {
-  const raw = await readChildTranscriptRaw(profileRoot, child, byteCap);
+  const raw = await readChildTranscriptRaw(profileRoot, child, byteCap, appDataDirName);
   if (raw === undefined) return undefined;
   return {
     steps: raw.contents.length === 0 ? [] : transcriptSteps(raw.contents, prompt),
@@ -1028,12 +1031,15 @@ async function resolveAntigravityInvokeRecord(
     readonly childSessionId?: string | null | undefined;
     readonly launch: BatchLaunch;
     readonly siblings: ReadonlyArray<BatchLaunch & { readonly nativeTaskId: string }>;
+    readonly appDataDirName?: string | undefined;
   },
 ): Promise<InvokeRecord | undefined> {
+  const appDataDirName = input.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR;
   const detached = await findDetachedInvokeRecord(
     profileRoot,
     input.rootSessionId,
     input.nativeTaskId,
+    appDataDirName,
   );
   if (detached !== undefined) return detached;
   if (input.childSessionId != null && NATIVE_ID.test(input.childSessionId)) {
@@ -1046,7 +1052,7 @@ async function resolveAntigravityInvokeRecord(
   const databasePath = (
     await antigravityManagedPath(
       profileRoot,
-      ["antigravity-acp", "conversations", `${input.rootSessionId}.db`],
+      [appDataDirName, "conversations", `${input.rootSessionId}.db`],
       "file",
     )
   )?.path;
@@ -1088,8 +1094,10 @@ export const readAntigravitySubagentTranscript = Effect.fn("readAntigravitySubag
     readonly launch: BatchLaunch;
     readonly siblings: ReadonlyArray<BatchLaunch & { readonly nativeTaskId: string }>;
     readonly finalize?: boolean | undefined;
+    readonly appDataDirName?: string | undefined;
   }): Effect.fn.Return<SubagentTranscript> {
     if (!NATIVE_ID.test(input.rootSessionId)) return { entries: [] };
+    const appDataDirName = input.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR;
     const read = async (): Promise<SubagentTranscript> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return { entries: [] };
@@ -1103,9 +1111,12 @@ export const readAntigravitySubagentTranscript = Effect.fn("readAntigravitySubag
       const multiChild = children.length > 1;
       const perChild = await Promise.all(
         children.map(async (child, index) => {
-          const raw = await readChildTranscriptRaw(profileRoot, child, byteCap).catch(
-            () => undefined,
-          );
+          const raw = await readChildTranscriptRaw(
+            profileRoot,
+            child,
+            byteCap,
+            appDataDirName,
+          ).catch(() => undefined);
           if (raw === undefined || raw.contents.length === 0)
             return { entries: [], model: undefined };
           const launch = launches[index];
@@ -1153,8 +1164,10 @@ export const readAntigravityChildWork = Effect.fn("readAntigravityChildWork")(fu
   readonly launch: BatchLaunch;
   /** The thread's other Antigravity batches from this instance. */
   readonly siblings: ReadonlyArray<BatchLaunch & { readonly nativeTaskId: string }>;
+  readonly appDataDirName?: string | undefined;
 }) {
   if (!NATIVE_ID.test(input.rootSessionId)) return [];
+  const appDataDirName = input.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR;
   return yield* Effect.tryPromise({
     try: async (): Promise<ReadonlyArray<OrchestrationV2NativeChildWork>> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
@@ -1174,6 +1187,7 @@ export const readAntigravityChildWork = Effect.fn("readAntigravityChildWork")(fu
             child,
             launches[index]?.prompt ?? "",
             byteCap,
+            appDataDirName,
           ).catch(() => undefined);
           return {
             conversationId: child.conversationId,
@@ -1231,8 +1245,12 @@ const decodeDetachedSubagent = Schema.decodeUnknownOption(
 );
 
 /** A conversation's inbox. Throws past a bound or on a file it cannot read, so nothing is proven. */
-async function readInbox(profileRoot: string, conversationId: string) {
-  const directory = ["antigravity-acp", "brain", conversationId, ".system_generated", "messages"];
+async function readInbox(
+  profileRoot: string,
+  conversationId: string,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
+) {
+  const directory = [appDataDirName, "brain", conversationId, ".system_generated", "messages"];
   const inbox = await antigravityManagedPath(profileRoot, directory, "directory");
   if (inbox === undefined) return [];
   // `read.json` is the runtime's read receipts, not a message.
@@ -1254,10 +1272,11 @@ type ChildMessage = Awaited<ReturnType<typeof readInbox>>[number];
 async function listDetachedChildIds(
   profileRoot: string,
   rootSessionId: string,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ): Promise<ReadonlyArray<string> | undefined> {
   const children = await antigravityManagedPath(
     profileRoot,
-    ["antigravity-acp", "brain", rootSessionId, ".system_generated", "subagents"],
+    [appDataDirName, "brain", rootSessionId, ".system_generated", "subagents"],
     "directory",
   );
   if (children === undefined) return undefined;
@@ -1351,10 +1370,11 @@ interface DiskSwarmMember {
 async function readDiskSwarmMembersByConversationId(
   profileRoot: string,
   rootSessionId: string,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ): Promise<ReadonlyMap<string, DiskSwarmMember>> {
   const file = await antigravityManagedPath(
     profileRoot,
-    ["antigravity-acp", "brain", rootSessionId, ".system_generated", "swarm", "members.json"],
+    [appDataDirName, "brain", rootSessionId, ".system_generated", "swarm", "members.json"],
     "file",
   );
   if (file === undefined || file.info.size > MAX_STEP_BYTES) return new Map();
@@ -1378,17 +1398,15 @@ async function readDiskSwarmMembersByConversationId(
   return byConversation;
 }
 
-async function readDetachedSubagent(profileRoot: string, rootSessionId: string, childId: string) {
+async function readDetachedSubagent(
+  profileRoot: string,
+  rootSessionId: string,
+  childId: string,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
+) {
   const file = await antigravityManagedPath(
     profileRoot,
-    [
-      "antigravity-acp",
-      "brain",
-      rootSessionId,
-      ".system_generated",
-      "subagents",
-      `${childId}.json`,
-    ],
+    [appDataDirName, "brain", rootSessionId, ".system_generated", "subagents", `${childId}.json`],
     "file",
   );
   if (file === undefined || file.info.size > MAX_STEP_BYTES) return undefined;
@@ -1409,19 +1427,25 @@ async function findDetachedInvokeRecord(
   profileRoot: string,
   rootSessionId: string,
   nativeTaskId: string,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ): Promise<InvokeRecord | undefined> {
-  const childIds = await listDetachedChildIds(profileRoot, rootSessionId);
+  const childIds = await listDetachedChildIds(profileRoot, rootSessionId, appDataDirName);
   if (childIds === undefined || childIds.length === 0) return undefined;
   const matches: Array<InvokeRecord & { readonly isSwarm: boolean }> = [];
   for (const childId of childIds) {
-    const messages = await readInbox(profileRoot, childId).catch(() => undefined);
+    const messages = await readInbox(profileRoot, childId, appDataDirName).catch(() => undefined);
     // An unreadable or oversized sibling inbox could also claim this id, so uniqueness is unproven.
     if (messages === undefined) return undefined;
     const launchMessage = messages.find(
       (message) => detachedLaunchCall(message, rootSessionId)?.id === nativeTaskId,
     );
     if (launchMessage === undefined) continue;
-    const subagent = await readDetachedSubagent(profileRoot, rootSessionId, childId);
+    const subagent = await readDetachedSubagent(
+      profileRoot,
+      rootSessionId,
+      childId,
+      appDataDirName,
+    );
     if (subagent === undefined) return undefined;
     const call = launchMessage.sourceMetadata?.tool?.toolCall;
     const isSwarm = call?.name === "swarm";
@@ -1489,8 +1513,9 @@ const decodeInboxPriorityMessage = Schema.decodeUnknownOption(
 async function hasUnreadWakingInboxMessage(
   profileRoot: string,
   sessionId: string,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ): Promise<boolean> {
-  const directory = ["antigravity-acp", "brain", sessionId, ".system_generated", "messages"];
+  const directory = [appDataDirName, "brain", sessionId, ".system_generated", "messages"];
   const inbox = await antigravityManagedPath(profileRoot, directory, "directory");
   if (inbox === undefined) return false;
   const entries = await NodeFSP.readdir(inbox.path).catch(() => undefined);
@@ -1529,10 +1554,11 @@ async function hasUnreadWakingInboxMessage(
 async function readLastTranscriptLine(
   profileRoot: string,
   sessionId: string,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ): Promise<Schema.Schema.Type<typeof TranscriptLine> | undefined> {
   const transcript = await antigravityManagedPath(
     profileRoot,
-    ["antigravity-acp", "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"],
+    [appDataDirName, "brain", sessionId, ".system_generated", "logs", "transcript.jsonl"],
     "file",
   );
   if (transcript === undefined) return undefined;
@@ -1572,21 +1598,19 @@ async function readLastTranscriptLine(
  * `transcript.jsonl` tail. agy reports the model it ran only there, not over ACP.
  */
 export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedModel")(
-  function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
+  function* (input: {
+    readonly profileDirectory: string;
+    readonly sessionId: string;
+    readonly appDataDirName?: string | undefined;
+  }) {
     if (!NATIVE_ID.test(input.sessionId)) return undefined;
+    const appDataDirName = input.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR;
     const read = async (): Promise<string | undefined> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return undefined;
       const transcript = await antigravityManagedPath(
         profileRoot,
-        [
-          "antigravity-acp",
-          "brain",
-          input.sessionId,
-          ".system_generated",
-          "logs",
-          "transcript.jsonl",
-        ],
+        [appDataDirName, "brain", input.sessionId, ".system_generated", "logs", "transcript.jsonl"],
         "file",
       );
       if (transcript === undefined) return undefined;
@@ -1626,13 +1650,19 @@ export const readAntigravityExecutedModel = Effect.fn("readAntigravityExecutedMo
  * Fails closed when records are missing, linked, or unreadable.
  */
 export const readAntigravityPendingReply = Effect.fn("readAntigravityPendingReply")(
-  function* (input: { readonly profileDirectory: string; readonly sessionId: string }) {
+  function* (input: {
+    readonly profileDirectory: string;
+    readonly sessionId: string;
+    readonly appDataDirName?: string | undefined;
+  }) {
     if (!NATIVE_ID.test(input.sessionId)) return false;
+    const appDataDirName = input.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR;
     const read = async (): Promise<boolean> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return false;
-      if (await hasUnreadWakingInboxMessage(profileRoot, input.sessionId)) return true;
-      const lastStep = await readLastTranscriptLine(profileRoot, input.sessionId);
+      if (await hasUnreadWakingInboxMessage(profileRoot, input.sessionId, appDataDirName))
+        return true;
+      const lastStep = await readLastTranscriptLine(profileRoot, input.sessionId, appDataDirName);
       if (lastStep === undefined || lastStep.type !== "SYSTEM_MESSAGE") return false;
       return (
         lastStep.content === undefined ||
@@ -1659,15 +1689,22 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
     readonly rootSessionId: string;
     readonly toolCallIds: ReadonlyArray<string>;
     readonly childSessionIds?: ReadonlyMap<string, string>;
+    readonly appDataDirName?: string | undefined;
   }) {
     if (!NATIVE_ID.test(input.rootSessionId)) return [];
+    const appDataDirName = input.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR;
     const read = async (): Promise<ReadonlyArray<string>> => {
       const profileRoot = await antigravityProfileRoot(input.profileDirectory);
       if (profileRoot === undefined) return [];
-      const detachedChildIds = await listDetachedChildIds(profileRoot, input.rootSessionId);
+      const detachedChildIds = await listDetachedChildIds(
+        profileRoot,
+        input.rootSessionId,
+        appDataDirName,
+      );
       const swarmMembers = await readDiskSwarmMembersByConversationId(
         profileRoot,
         input.rootSessionId,
+        appDataDirName,
       );
       if (detachedChildIds === undefined && swarmMembers.size === 0) return [];
       const childIds = new Set<string>();
@@ -1688,7 +1725,9 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
       const getReported = async (): Promise<ReadonlyMap<string | undefined, number> | null> => {
         if (reported === undefined) {
           try {
-            reported = lastReportTimes(await readInbox(profileRoot, input.rootSessionId));
+            reported = lastReportTimes(
+              await readInbox(profileRoot, input.rootSessionId, appDataDirName),
+            );
           } catch {
             // Fail closed for classic children without discarding confirmed roster matches.
             reported = null;
@@ -1718,7 +1757,7 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
           if (reportedAt === null) continue;
           if (reportedAt.has(childId)) {
             try {
-              childMessages = await readInbox(profileRoot, childId);
+              childMessages = await readInbox(profileRoot, childId, appDataDirName);
             } catch {
               continue;
             }
@@ -1728,7 +1767,12 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
           }
         }
         // `manage_subagents` kill only marks the record; a killed child never reports.
-        const subagent = await readDetachedSubagent(profileRoot, input.rootSessionId, childId);
+        const subagent = await readDetachedSubagent(
+          profileRoot,
+          input.rootSessionId,
+          childId,
+          appDataDirName,
+        );
         if (subagent?.state === "SUBAGENT_STATE_KILLED") continue;
         let matchedDirectly = false;
         const directTaskId = `swarm:${childId}`;
@@ -1743,7 +1787,7 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
         if (swarmMember !== undefined && matchedDirectly) continue;
         if (childMessages === undefined) {
           try {
-            childMessages = await readInbox(profileRoot, childId);
+            childMessages = await readInbox(profileRoot, childId, appDataDirName);
           } catch {
             continue;
           }
@@ -1771,8 +1815,13 @@ export const readAntigravityChildrenAtWork = Effect.fn("readAntigravityChildrenA
  */
 export const readAntigravityDetachedChildrenAtWork = Effect.fn(
   "readAntigravityDetachedChildrenAtWork",
-)(function* (input: { readonly profileDirectory: string; readonly rootSessionId: string }) {
+)(function* (input: {
+  readonly profileDirectory: string;
+  readonly rootSessionId: string;
+  readonly appDataDirName?: string | undefined;
+}) {
   if (!NATIVE_ID.test(input.rootSessionId)) return [];
+  const appDataDirName = input.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR;
   const read = async () => {
     const children: Array<{
       readonly nativeTaskId: string;
@@ -1782,13 +1831,22 @@ export const readAntigravityDetachedChildrenAtWork = Effect.fn(
     }> = [];
     const profileRoot = await antigravityProfileRoot(input.profileDirectory);
     if (profileRoot === undefined) return children;
-    const childIds = await listDetachedChildIds(profileRoot, input.rootSessionId);
+    const childIds = await listDetachedChildIds(profileRoot, input.rootSessionId, appDataDirName);
     if (childIds === undefined || childIds.length === 0) return children;
-    const reported = lastReportTimes(await readInbox(profileRoot, input.rootSessionId));
+    const reported = lastReportTimes(
+      await readInbox(profileRoot, input.rootSessionId, appDataDirName),
+    );
     for (const childId of childIds) {
-      const record = await readDetachedSubagent(profileRoot, input.rootSessionId, childId);
+      const record = await readDetachedSubagent(
+        profileRoot,
+        input.rootSessionId,
+        childId,
+        appDataDirName,
+      );
       if (record === undefined || record.state === "SUBAGENT_STATE_KILLED") continue;
-      const childInbox = await readInbox(profileRoot, childId).catch(() => undefined);
+      const childInbox = await readInbox(profileRoot, childId, appDataDirName).catch(
+        () => undefined,
+      );
       if (childInbox === undefined) continue;
       if (!instructedSinceReport(reported, childId, childInbox, input.rootSessionId)) continue;
       const launchMessage = childInbox.find(

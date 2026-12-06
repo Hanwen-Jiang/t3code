@@ -29,6 +29,12 @@ export const ANTIGRAVITY_AUTH_STDOUT_PREFIX =
 export const ANTIGRAVITY_AUTH_BROWSER_MARKER = "__T3_ANTIGRAVITY_AUTH_URL__";
 export const ANTIGRAVITY_SIGN_IN_REQUIRED_MESSAGE =
   "Sign in to Antigravity in Settings before you continue.";
+export const ANTIGRAVITY_ACP_DATA_DIR = "antigravity-acp";
+const ANTIGRAVITY_DESKTOP_DATA_DIR = "antigravity";
+
+export function resolveAntigravityDataDirName(shareDesktopProfile = false): string {
+  return shareDesktopProfile ? ANTIGRAVITY_DESKTOP_DATA_DIR : ANTIGRAVITY_ACP_DATA_DIR;
+}
 
 const maxAuthorizationUrlLength = 16_384;
 const maxBrowserHelperLineLength =
@@ -88,6 +94,8 @@ export interface AntigravityProfile {
   readonly tokenPath: string;
   readonly browserCommand: string;
   readonly caBundlePath?: string;
+  readonly appDataDirName?: string | undefined;
+  readonly sharedDesktop?: boolean | undefined;
 }
 
 export interface AntigravityAuthConfig {
@@ -225,11 +233,11 @@ function antigravityEnvironment(
       : {}),
     // The 1.5 CLI ignores AGY_ACP_FORCE_FILE_STORAGE and keeps Google sign-ins in one OS keyring
     // entry for every profile, unless it believes it runs over SSH. Sign-in then uses `--login`.
-    ...(auth.authMethod === "oauth-personal"
+    ...(auth.authMethod === "oauth-personal" && !profile.sharedDesktop
       ? { SSH_CONNECTION: baseEnv.SSH_CONNECTION || "127.0.0.1 0 127.0.0.1 0" }
       : {}),
     GEMINI_HOME: profile.geminiHome,
-    AGY_ACP_FORCE_FILE_STORAGE: "1",
+    ...(profile.sharedDesktop ? {} : { AGY_ACP_FORCE_FILE_STORAGE: "1" }),
     // agy's troubleshooting docs specify "true"; the interactive CLI keeps self-updating with "1".
     AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     BROWSER: profile.browserCommand,
@@ -449,6 +457,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
   readonly platform?: NodeJS.Platform;
   readonly auth?: AntigravityAuthConfig;
   readonly userHome?: string;
+  readonly shareDesktopProfile?: boolean | undefined;
 }) {
   const auth = input.auth ?? ANTIGRAVITY_PERSONAL_AUTH;
   const fs = yield* FileSystem.FileSystem;
@@ -489,8 +498,10 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     );
   }
 
+  const sharedDesktop = input.shareDesktopProfile === true;
+  const appDataDirName = resolveAntigravityDataDirName(sharedDesktop);
   const geminiHome = path.resolve(input.profileDirectory);
-  const acpDirectory = path.join(geminiHome, "antigravity-acp");
+  const acpDirectory = path.join(geminiHome, appDataDirName);
   const caBundlePath = yield* resolveAntigravityCaBundle(platform, input.baseEnv ?? process.env);
   const profile: AntigravityProfile = {
     platform,
@@ -499,6 +510,7 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
     tokenPath: path.join(acpDirectory, "acp_token.json"),
     browserCommand,
     ...(caBundlePath === undefined ? {} : { caBundlePath }),
+    ...(sharedDesktop ? { appDataDirName, sharedDesktop: true } : {}),
   };
   const environment = antigravityEnvironment(profile, input.baseEnv ?? process.env, auth);
   yield* Effect.gen(function* () {
@@ -539,6 +551,17 @@ export const prepareAntigravityProfile = Effect.fn("prepareAntigravityProfile")(
         : authSupportError("Antigravity browser suppression could not be verified."),
     ),
   );
+
+  if (sharedDesktop) {
+    yield* fs
+      .makeDirectory(acpDirectory, { recursive: true })
+      .pipe(
+        Effect.mapError(() =>
+          authSupportError("The Antigravity profile directory could not be created."),
+        ),
+      );
+    return profile;
+  }
 
   for (const directory of [geminiHome, acpDirectory]) {
     yield* fs
@@ -587,7 +610,7 @@ export function buildAntigravityAcpSpawnInput(input: {
       input.profile.geminiHome,
       "--app-data-dir",
       // The CLI joins this beneath gemini-dir, including when the value is absolute.
-      "antigravity-acp",
+      input.profile.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR,
     ],
     cwd: input.cwd,
     env: antigravityEnvironment(

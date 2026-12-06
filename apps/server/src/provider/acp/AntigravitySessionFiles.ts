@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { ANTIGRAVITY_ACP_DATA_DIR } from "../antigravityAuthSupport.ts";
 import { protoFields } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
 
@@ -57,13 +58,14 @@ function decodeTrajectoryOwnership(blob: Uint8Array):
 async function readDatabaseWorkspacePaths(
   profileDirectory: string,
   sessionId: string,
+  appDataDirName = ANTIGRAVITY_ACP_DATA_DIR,
 ): Promise<ReadonlyArray<string> | undefined> {
   const profileRoot = await antigravityProfileRoot(profileDirectory);
   if (profileRoot === undefined) return undefined;
   const databasePath = (
     await antigravityManagedPath(
       profileRoot,
-      ["antigravity-acp", "conversations", `${sessionId}.db`],
+      [appDataDirName, "conversations", `${sessionId}.db`],
       "file",
     )
   )?.path;
@@ -120,6 +122,7 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
     readonly profileDirectory: string;
     readonly sessionId: string | undefined;
     readonly cwd: string;
+    readonly appDataDirName?: string | undefined;
   }) {
     const { sessionId } = input;
     if (sessionId === undefined || !isNativeSessionId(sessionId)) {
@@ -127,7 +130,8 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
     }
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const acpDirectory = path.join(input.profileDirectory, "antigravity-acp");
+    const appDataDirName = input.appDataDirName ?? ANTIGRAVITY_ACP_DATA_DIR;
+    const acpDirectory = path.join(input.profileDirectory, appDataDirName);
     const base = path.join(acpDirectory, "conversations", sessionId);
 
     if (yield* fs.exists(`${base}.meta`)) {
@@ -140,7 +144,7 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
     } else {
       // Antigravity CLI 1.5+ writes no `.meta` sidecar; workspace URIs live in the session DB.
       const workspacePaths = yield* Effect.promise(() =>
-        readDatabaseWorkspacePaths(input.profileDirectory, sessionId),
+        readDatabaseWorkspacePaths(input.profileDirectory, sessionId, appDataDirName),
       );
       if (workspacePaths === undefined || workspacePaths.length === 0) {
         return;
